@@ -6,11 +6,17 @@ export class KeyboardInput {
   private readonly pressed = new Set<string>();
   private readonly edgeActions = new Set<string>();
   private enabled = true;
+  private pointerSteering = false;
+  private pointerPitch = 0;
+  private pointerTurn = 0;
 
   constructor(private readonly target: Window = window) {
     this.target.addEventListener("keydown", this.onKeyDown);
     this.target.addEventListener("keyup", this.onKeyUp);
     this.target.addEventListener("blur", this.onBlur);
+    this.target.addEventListener("pointerdown", this.onPointerDown);
+    this.target.addEventListener("pointermove", this.onPointerMove);
+    this.target.addEventListener("pointerup", this.onPointerUp);
   }
 
   setEnabled(enabled: boolean): void {
@@ -20,11 +26,18 @@ export class KeyboardInput {
 
   read(): InputActions {
     if (!this.enabled) return this.emptyActions();
+    const keyboardPitch = this.axis("KeyS", "KeyW") || this.axis("ArrowDown", "ArrowUp");
+    const keyboardTurn = this.axis("KeyA", "KeyD") || this.axis("ArrowLeft", "ArrowRight");
+    const fineYaw = this.axis("KeyQ", "KeyE");
+    if (!this.pointerSteering) {
+      this.pointerPitch *= 0.72;
+      this.pointerTurn *= 0.72;
+    }
     const actions: InputActions = {
       controls: {
-        pitch: this.axis("KeyS", "KeyW"),
-        roll: this.axis("KeyA", "KeyD"),
-        yaw: this.axis("KeyQ", "KeyE"),
+        pitch: clampAxis(keyboardPitch + this.pointerPitch),
+        roll: clampAxis(keyboardTurn * 0.82 + this.pointerTurn),
+        yaw: clampAxis(keyboardTurn * 0.62 + fineYaw * 0.72 + this.pointerTurn * 0.52),
         throttle: this.axis("ControlLeft", "ShiftLeft") || this.axis("ControlRight", "ShiftRight"),
       },
       dropCargo: this.consume("Space"),
@@ -39,6 +52,9 @@ export class KeyboardInput {
     this.target.removeEventListener("keydown", this.onKeyDown);
     this.target.removeEventListener("keyup", this.onKeyUp);
     this.target.removeEventListener("blur", this.onBlur);
+    this.target.removeEventListener("pointerdown", this.onPointerDown);
+    this.target.removeEventListener("pointermove", this.onPointerMove);
+    this.target.removeEventListener("pointerup", this.onPointerUp);
   }
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
@@ -55,6 +71,24 @@ export class KeyboardInput {
   private readonly onBlur = (): void => {
     this.pressed.clear();
     this.edgeActions.clear();
+    this.pointerSteering = false;
+    this.pointerPitch = 0;
+    this.pointerTurn = 0;
+  };
+
+  private readonly onPointerDown = (event: PointerEvent): void => {
+    if (!this.enabled || event.button !== 0 || !(event.target instanceof HTMLCanvasElement)) return;
+    this.pointerSteering = true;
+  };
+
+  private readonly onPointerMove = (event: PointerEvent): void => {
+    if (!this.pointerSteering) return;
+    this.pointerTurn = clampAxis(this.pointerTurn + event.movementX * 0.009);
+    this.pointerPitch = clampAxis(this.pointerPitch - event.movementY * 0.009);
+  };
+
+  private readonly onPointerUp = (): void => {
+    this.pointerSteering = false;
   };
 
   private axis(negative: string, positive: string): number {
@@ -76,4 +110,8 @@ export class KeyboardInput {
       pause: false,
     };
   }
+}
+
+function clampAxis(value: number): number {
+  return Math.max(-1, Math.min(1, value));
 }

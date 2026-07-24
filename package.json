@@ -13,7 +13,8 @@
     "test:compiler": "UV_CACHE_DIR=server/.uv-cache uv run --project server --directory server pytest",
     "test:all": "npm test && npm run test:compiler",
     "test:watch": "vitest",
-    "generate:aircraft": "node scripts/generate-aircraft.mjs"
+    "generate:aircraft": "node scripts/generate-aircraft.mjs",
+    "generate:real-aircraft": "node scripts/generate-real-aircraft.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.19.3",

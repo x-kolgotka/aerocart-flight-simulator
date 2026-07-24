@@ -1,6 +1,6 @@
 # AEROCART // Procedural Field Test
 
-Браузерная миссия грузового БПЛА над процедурно собранным реальным участком 20 × 20 км. Cesium используется только для выбора координат; во время полёта локальный Three.js-рендер показывает рельеф Copernicus, биомы ESA WorldCover и объекты OpenStreetMap.
+Браузерная миссия грузового БПЛА над процедурно собранным реальным участком 60 × 60 км. По умолчанию выбран Большой Сочи: побережье, город, Адлер, Олимпийский парк и направление Красной Поляны. Cesium остаётся доступен для выбора другого центра; во время полёта локальный Three.js-рендер показывает рельеф Copernicus, биомы ESA WorldCover, дороги OpenStreetMap и объединённые здания OSM + Overture Maps.
 
 ## Запуск
 
@@ -23,11 +23,13 @@ VITE_CESIUM_ION_TOKEN=your_token_here
 
 ## Что генерируется
 
-- heightfield 641 × 641 из Copernicus GLO-30 с fallback на GLO-90;
-- 400 бесшовных чанков по 1 км;
+- heightfield 1201 × 1201 из Copernicus GLO-30 с fallback на GLO-90;
+- 400 бесшовных чанков по 3 км;
 - классы поверхности ESA WorldCover;
-- дороги, здания и вода OpenStreetMap;
+- непрерывные дороги и вода OpenStreetMap, точные здания и building parts OSM + Overture Maps;
 - процедурные PBR-материалы, растительность и локальные коллайдеры;
+- сухопутный маршрут над Сочи, белые нефтебочки с цепной детонацией и позиции ПВО;
+- физически летящие трассирующие пули и самонаводящиеся ракеты;
 - детерминированный маршрут, точка старта и зона доставки.
 
 Если внешние источники недоступны, кнопка автономного рельефа создаёт локальную terrain-only карту. Copernicus и WorldCover могут использовать fallback независимо от OSM.
@@ -60,4 +62,4 @@ npm run test:all
 npm run build
 ```
 
-Атрибуции остаются видимыми в HUD: © OpenStreetMap contributors, Copernicus DEM и ESA WorldCover.
+Атрибуции остаются видимыми в HUD: © OpenStreetMap contributors, Overture Maps Foundation, Copernicus DEM и ESA WorldCover.

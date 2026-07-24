@@ -1,13 +1,13 @@
-export const AREA_SIZE_KM = 20 as const;
+export const AREA_SIZE_KM = 60 as const;
 export const AREA_HALF_SIZE_M = (AREA_SIZE_KM * 1000) / 2;
 export const FIXED_TIME_STEP = 1 / 60;
 export const MAX_FRAME_DELTA = 0.1;
-export const START_DISTANCE_M = 6000;
+export const START_DISTANCE_M = 12_000;
 export const START_ALTITUDE_AGL_M = 850;
 export const TARGET_RADIUS_M = 150;
 export const DELIVERY_LIMIT_M = 250;
 export const OUT_OF_BOUNDS_GRACE_SECONDS = 5;
 export const COLLISION_GRACE_SECONDS = 3;
 export const LOD_COLLISION_GRACE_SECONDS = 1;
-export const STORAGE_KEY = "aerocart:last-area";
+export const STORAGE_KEY = "aerocart:last-area:v2";
 export const CESIUM_TOKEN = import.meta.env.VITE_CESIUM_ION_TOKEN?.trim() ?? "";

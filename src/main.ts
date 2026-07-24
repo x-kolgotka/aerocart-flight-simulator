@@ -1,22 +1,35 @@
 import "./styles.css";
-import { CESIUM_TOKEN, FIXED_TIME_STEP, MAX_FRAME_DELTA, STORAGE_KEY } from "./config/constants";
+import { CESIUM_TOKEN, FIXED_TIME_STEP, MAX_FRAME_DELTA } from "./config/constants";
+import { DEFAULT_DRONE_ID, getDroneProfile } from "./config/drones";
 import { KeyboardInput } from "./input/KeyboardInput";
 import { CesiumWorld, defaultSelection } from "./render/CesiumWorld";
 import { ThreeFlightWorld } from "./render/ThreeFlightWorld";
 import { createInitialFlightState, isOutOfBoundsFailure, stepFlight } from "./simulation/flight";
-import { basisFromEuler, clamp, length, radiansToDegrees, transformLocalPoint } from "./simulation/math";
-import { createMissionState, failMission, releaseCargo, resolveImpact, stepCargo } from "./simulation/mission";
+import { clamp, length, radiansToDegrees } from "./simulation/math";
+import { completeCanisterMission, createMissionState } from "./simulation/mission";
+import {
+  combatThreat,
+  destroyedCanisterGroups,
+  nearestBarrelDistance,
+  nearestBarrelPosition,
+  resetCombatForRespawn,
+  stepCombat,
+} from "./simulation/combat";
 import { MapCompilerClient } from "./services/MapCompilerClient";
 import type {
   AppPhase,
   AreaSelection,
   CameraMode,
+  CombatState,
   FlightState,
   MissionState,
   PreparedArea,
+  SessionLoadout,
   Telemetry,
 } from "./types";
 import { AppUI } from "./ui/AppUI";
+
+const IMPACT_CINEMATIC_SECONDS = 4.8;
 
 class AerocartApp {
   private readonly ui: AppUI;
@@ -25,16 +38,20 @@ class AerocartApp {
   private readonly compiler = new MapCompilerClient();
   private readonly input = new KeyboardInput();
   private phase: AppPhase = "select";
-  private selection: AreaSelection = loadSelection();
+  private readonly selection: AreaSelection = defaultSelection();
+  private loadout: SessionLoadout = { role: "drone", droneId: DEFAULT_DRONE_ID };
   private preparedArea: PreparedArea | null = null;
   private flight: FlightState | null = null;
   private mission: MissionState | null = null;
+  private combat: CombatState | null = null;
   private cameraMode: CameraMode = "chase";
   private lastFrameTime = performance.now();
   private accumulator = 0;
   private smoothedFps = 60;
   private hudAccumulator = 0;
   private running = true;
+  private respawnTimer = 0;
+  private pendingMissionComplete = false;
 
   constructor(root: HTMLElement) {
     this.ui = new AppUI(root);
@@ -45,19 +62,22 @@ class AerocartApp {
     this.flightWorld = new ThreeFlightWorld(threeContainer);
     this.ui.bind({
       onPrepare: () => void this.prepareArea(false),
-      onSearch: (query) => void this.search(query),
+      onSelectDrone: (droneId) => {
+        this.loadout = { role: "drone", droneId };
+      },
       onRestart: () => this.restartMission(),
       onBackToMap: () => this.backToMap(),
       onResume: () => this.resumeFlight(),
       onUseFallback: () => void this.prepareArea(true),
     });
+    this.ui.setSelectedDrone(this.loadout.droneId);
   }
 
   async start(): Promise<void> {
     await this.globe.initializeDemoMap();
     this.globe.setSelection(this.selection);
     this.globe.flyToSelection(this.selection, 0);
-    this.enableSelectionPicking();
+    this.globe.disableAreaPicking();
     this.ui.setSelection(this.selection);
     this.ui.setMapMode("demo", Boolean(CESIUM_TOKEN));
     this.ui.showSelection();
@@ -85,18 +105,16 @@ class AerocartApp {
     }
     if (this.phase === "flight" && this.flight && this.mission && this.preparedArea) {
       if (actions.restart) this.restartMission();
-      if (actions.toggleCamera) {
+      if (actions.toggleCamera && this.respawnTimer <= 0) {
         this.cameraMode = this.cameraMode === "chase" ? "fpv" : "chase";
         this.ui.setCameraMode(this.cameraMode);
       }
-      if (actions.dropCargo && this.mission.cargoAvailable) this.dropCargo();
       this.accumulator += frameDelta;
       while (this.accumulator >= FIXED_TIME_STEP && this.phase === "flight") {
         this.fixedUpdate(actions.controls, FIXED_TIME_STEP);
         this.accumulator -= FIXED_TIME_STEP;
       }
       this.flightWorld.updateAircraft(this.flight, this.cameraMode, frameDelta);
-      this.flightWorld.renderCargo(this.mission.cargo);
       this.hudAccumulator += frameDelta;
       if (this.hudAccumulator >= 0.1) {
         this.hudAccumulator %= 0.1;
@@ -108,38 +126,93 @@ class AerocartApp {
   };
 
   private fixedUpdate(controls: Parameters<typeof stepFlight>[1], dt: number): void {
-    if (!this.flight || !this.mission || !this.preparedArea) return;
+    if (!this.flight || !this.mission || !this.preparedArea || !this.combat) return;
+    if (this.respawnTimer > 0) {
+      this.respawnTimer = Math.max(0, this.respawnTimer - dt);
+      this.mission.elapsed += dt;
+      this.flight.elapsed = this.mission.elapsed;
+      this.combat.time += dt;
+      this.flightWorld.updateCombatVisuals(this.combat, [], this.flight.position, dt);
+      if (this.respawnTimer <= 0) {
+        if (this.pendingMissionComplete) {
+          this.flightWorld.endImpactCinematic();
+          this.ui.setCinematic(false);
+          completeCanisterMission(this.mission);
+          this.finishMission();
+        } else {
+          this.respawnDrone();
+        }
+      }
+      return;
+    }
     stepFlight(this.flight, controls, dt);
     this.mission.elapsed = this.flight.elapsed;
     const collision = this.flightWorld.updateCollisionSampler(this.flight);
 
-    if (this.mission.cargo?.active) {
-      stepCargo(this.mission.cargo, dt);
-      if (this.flightWorld.cargoHasImpacted(this.mission.cargo)) {
-        resolveImpact(this.mission, this.mission.cargo, this.preparedArea.target);
-        this.finishMission();
-        return;
-      }
+    const combatResult = stepCombat(
+      this.combat,
+      this.flight,
+      null,
+      dt,
+      (x, y) => this.flightWorld.surfaceHeightAt(x, y),
+    );
+    this.flightWorld.updateCombatVisuals(this.combat, combatResult.events, this.flight.position, dt);
+    const canisterExplosions = combatResult.events.filter((event) => event.type === "barrel-exploded");
+    if (canisterExplosions.length > 0) {
+      this.mission.targetsDestroyed = destroyedCanisterGroups(this.combat);
+      const impact = canisterExplosions.reduce(
+        (sum, event) => ({
+          x: sum.x + event.position.x / canisterExplosions.length,
+          y: sum.y + event.position.y / canisterExplosions.length,
+          z: sum.z + event.position.z / canisterExplosions.length,
+        }),
+        { x: 0, y: 0, z: 0 },
+      );
+      this.beginRespawn(
+        impact,
+        this.mission.targetsDestroyed >= this.mission.targetCount,
+        false,
+      );
+      return;
+    }
+    if (combatResult.destroyed) {
+      this.beginRespawn(this.flight.position, false, true);
+      return;
     }
     if (collision.collided) {
-      this.flight.crashed = true;
-      failMission(this.mission, "СТОЛКНОВЕНИЕ", "KITE-01 коснулся поверхности или здания. Увеличьте высоту и повторите заход.");
-      this.finishMission();
+      this.beginRespawn(this.flight.position, false, true);
       return;
     }
     if (isOutOfBoundsFailure(this.flight)) {
-      failMission(this.mission, "СЕКТОР ПОКИНУТ", "Связь с БПЛА потеряна за пределами зоны 20 × 20 км.");
-      this.finishMission();
+      this.beginRespawn(this.preparedArea.spawn, false, false);
+      return;
+    }
+    if (this.flightWorld.distanceToTarget(this.flight.position, this.preparedArea.target) > 6_000) {
+      this.beginRespawn(this.preparedArea.spawn, false, false);
     }
   }
 
-  private dropCargo(): void {
-    if (!this.flight || !this.mission) return;
-    const basis = basisFromEuler(this.flight.yaw, this.flight.pitch, this.flight.roll);
-    const releasePosition = transformLocalPoint(this.flight.position, basis, { x: -0.8, y: 0, z: -1.25 });
-    this.mission.cargo = releaseCargo(this.flight, releasePosition);
-    this.mission.cargoAvailable = false;
-    this.ui.showToast("KITE-01 отделил контейнер. Удерживайте визуальный контакт с зоной.");
+  private beginRespawn(position: FlightState["position"], missionComplete: boolean, addDroneExplosion: boolean): void {
+    if (!this.flight || !this.mission || !this.combat) return;
+    this.flight.crashed = true;
+    this.mission.respawns += 1;
+    this.pendingMissionComplete = missionComplete;
+    this.respawnTimer = IMPACT_CINEMATIC_SECONDS;
+    resetCombatForRespawn(this.combat);
+    this.flightWorld.beginImpactCinematic(position, addDroneExplosion);
+    this.ui.setCinematic(true);
+  }
+
+  private respawnDrone(): void {
+    if (!this.preparedArea || !this.mission || !this.combat) return;
+    const drone = getDroneProfile(this.loadout.droneId);
+    const nextTarget = nearestBarrelPosition(this.combat, this.preparedArea.spawn) ?? this.preparedArea.target;
+    this.flight = createInitialFlightState(this.preparedArea.spawn, nextTarget, drone.cruiseSpeed);
+    this.flight.elapsed = this.mission.elapsed;
+    this.pendingMissionComplete = false;
+    this.flightWorld.endImpactCinematic();
+    this.flightWorld.updateAircraft(this.flight, this.cameraMode, FIXED_TIME_STEP);
+    this.ui.setCinematic(false);
   }
 
   private telemetry(): Telemetry {
@@ -150,13 +223,20 @@ class AerocartApp {
       altitudeAgl: this.flightWorld.collisionSample.altitudeAgl,
       throttlePercent: this.flight.throttle * 100,
       heading: (radiansToDegrees(this.flight.yaw) + 360) % 360,
-      targetDistance: this.flightWorld.distanceToTarget(this.flight.position, this.preparedArea.target),
+      targetDistance: this.combat
+        ? nearestBarrelDistance(this.combat, this.flight.position) ?? 0
+        : this.flightWorld.distanceToTarget(this.flight.position, this.preparedArea.target),
       verticalSpeed: this.flight.velocity.z,
       fps: this.smoothedFps,
       streamingWarning: this.flightWorld.collisionSample.streamingWarning,
       heightSamplesPerSecond: this.flightWorld.collisionSample.heightSamplesPerSecond,
       collisionMode: this.flightWorld.collisionSample.mode,
       loadedChunks: this.flightWorld.loadedChunks,
+      integrity: this.combat ? (this.combat.integrity / this.combat.maxIntegrity) * 100 : 100,
+      threatLevel: this.combat ? combatThreat(this.combat, this.flight.position) : "clear",
+      activeMissiles: this.combat?.missiles.length ?? 0,
+      barrelsRemaining: this.combat?.barrels.filter((barrel) => !barrel.exploded).length ?? 0,
+      nearestBarrelDistance: this.combat ? nearestBarrelDistance(this.combat, this.flight.position) : null,
     };
   }
 
@@ -171,7 +251,14 @@ class AerocartApp {
         allowSynthetic,
         ({ progress, label, detail }) => this.ui.updatePreparation(progress, label, detail),
       );
-      await this.flightWorld.load(manifest, (progress, detail) => this.ui.updatePreparation(progress, "THREE.JS СЦЕНА", detail));
+      await this.flightWorld.load(
+        manifest,
+        (progress, detail) => this.ui.updatePreparation(progress, "THREE.JS СЦЕНА", detail),
+        getDroneProfile(this.loadout.droneId),
+      );
+      const compactSpawn = this.flightWorld.compactScenarioSpawn(manifest.spawn, manifest.target);
+      this.ui.updatePreparation(0.995, "ОПТИМИЗАЦИЯ СЦЕНЫ", "Прогреваем ближайшие городские чанки");
+      await this.flightWorld.prepareScenarioSpawn(compactSpawn, manifest.target);
       this.preparedArea = {
         selection: this.selection,
         mapMode: "generated",
@@ -179,7 +266,7 @@ class AerocartApp {
         manifestUrl: `/generated/${manifest.mapId}/manifest.json`,
         target: manifest.target,
         targetSurfaceHeight: manifest.targetSurfaceHeight,
-        spawn: manifest.spawn,
+        spawn: compactSpawn,
         preparedAt: Date.now(),
       };
       this.ui.setMapMode("generated", Boolean(CESIUM_TOKEN));
@@ -187,25 +274,34 @@ class AerocartApp {
       this.startMission();
     } catch (error) {
       console.error(error);
-      this.phase = "preparing";
+      this.phase = "select";
       this.ui.showPreparationError(error instanceof Error ? error.message : "Неизвестная ошибка компиляции карты");
     }
   }
 
   private startMission(): void {
     if (!this.preparedArea) return;
-    this.flight = createInitialFlightState(this.preparedArea.spawn);
-    this.mission = createMissionState();
+    const drone = getDroneProfile(this.loadout.droneId);
+    this.flightWorld.resetMissionVisuals();
+    this.combat = this.flightWorld.createCombatScenario(
+      this.preparedArea.spawn,
+      this.preparedArea.target,
+      drone.maxIntegrity,
+    );
+    const firstTarget = nearestBarrelPosition(this.combat, this.preparedArea.spawn) ?? this.preparedArea.target;
+    this.flight = createInitialFlightState(this.preparedArea.spawn, firstTarget, drone.cruiseSpeed);
+    this.mission = createMissionState(Math.ceil(this.combat.barrels.length / 3));
     this.cameraMode = "chase";
     this.accumulator = 0;
     this.hudAccumulator = 0;
-    this.flightWorld.resetMissionVisuals();
+    this.respawnTimer = 0;
+    this.pendingMissionComplete = false;
     this.flightWorld.startFlight();
     this.flightWorld.updateAircraft(this.flight, this.cameraMode, FIXED_TIME_STEP);
     this.phase = "flight";
     this.lastFrameTime = performance.now();
     this.ui.showFlight(this.cameraMode);
-    this.ui.showToast("KITE-01 в секторе. Следуйте к бирюзовому маяку.");
+    this.ui.setCinematic(false);
   }
 
   private restartMission(): void {
@@ -237,64 +333,16 @@ class AerocartApp {
     this.phase = "select";
     this.flight = null;
     this.mission = null;
+    this.combat = null;
     this.flightWorld.stopFlight();
     this.globe.setActive(true);
     this.globe.setSelection(this.selection);
     this.globe.flyToSelection(this.selection);
-    this.enableSelectionPicking();
+    this.globe.disableAreaPicking();
     this.ui.setMapMode("demo", Boolean(CESIUM_TOKEN));
     this.ui.showSelection();
   }
 
-  private async search(query: string): Promise<void> {
-    this.ui.setSearchBusy(true);
-    try {
-      const result = await this.globe.geocode(query, CESIUM_TOKEN);
-      if (!result) {
-        this.ui.showToast(CESIUM_TOKEN
-          ? "Место не найдено. Попробуйте другой запрос или координаты."
-          : "Без токена доступен поиск по координатам: широта, долгота.", "warning");
-        return;
-      }
-      this.selectArea(result.latitude, result.longitude, result.label);
-    } catch (error) {
-      console.error(error);
-      this.ui.showToast("Сервис поиска не ответил. Можно выбрать место кликом по глобусу.", "warning");
-    } finally {
-      this.ui.setSearchBusy(false);
-    }
-  }
-
-  private enableSelectionPicking(): void {
-    this.globe.enableAreaPicking((latitude, longitude) => this.selectArea(latitude, longitude, "Пользовательский сектор"));
-  }
-
-  private selectArea(latitude: number, longitude: number, label: string): void {
-    this.selection = {
-      centerLat: clamp(latitude, -85, 85),
-      centerLon: ((longitude + 540) % 360) - 180,
-      sizeKm: 20,
-      label,
-    };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(this.selection));
-    this.globe.setSelection(this.selection);
-    this.globe.flyToSelection(this.selection);
-    this.ui.setSelection(this.selection);
-  }
-}
-
-function loadSelection(): AreaSelection {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return defaultSelection();
-    const parsed = JSON.parse(raw) as Partial<AreaSelection>;
-    if (typeof parsed.centerLat !== "number" || typeof parsed.centerLon !== "number" || typeof parsed.label !== "string") {
-      return defaultSelection();
-    }
-    return { centerLat: parsed.centerLat, centerLon: parsed.centerLon, label: parsed.label, sizeKm: 20 };
-  } catch {
-    return defaultSelection();
-  }
 }
 
 const root = document.querySelector<HTMLElement>("#app");

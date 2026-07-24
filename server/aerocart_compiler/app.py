@@ -22,7 +22,7 @@ jobs: dict[str, dict] = {}
 app = FastAPI(title="AEROCART Local Map Compiler", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origin_regex=r"http://(?:127\.0\.0\.1|localhost):\d+",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -107,4 +107,3 @@ def make_job(map_id: str, cached: bool) -> dict:
         "manifestUrl": None,
         "error": None,
     }
-

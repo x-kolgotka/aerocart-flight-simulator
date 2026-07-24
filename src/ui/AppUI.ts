@@ -1,9 +1,10 @@
-import type { AreaSelection, CameraMode, MapMode, MissionState, Telemetry } from "../types";
+import { DRONE_PROFILES } from "../config/drones";
+import type { AreaSelection, CameraMode, DroneId, MapMode, MissionState, Telemetry } from "../types";
 import { formatTime } from "../simulation/mission";
 
 export interface UICallbacks {
   onPrepare: () => void;
-  onSearch: (query: string) => void;
+  onSelectDrone: (id: DroneId) => void;
   onRestart: () => void;
   onBackToMap: () => void;
   onResume: () => void;
@@ -37,10 +38,12 @@ export class AppUI {
     this.require("pause-back-button").addEventListener("click", callbacks.onBackToMap);
     this.require("resume-button").addEventListener("click", callbacks.onResume);
     this.require("fallback-button").addEventListener("click", callbacks.onUseFallback);
-    this.require<HTMLFormElement>("search-form").addEventListener("submit", (event) => {
-      event.preventDefault();
-      const query = this.require<HTMLInputElement>("search-input").value.trim();
-      if (query) callbacks.onSearch(query);
+    this.root.querySelectorAll<HTMLButtonElement>("[data-drone-id]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const id = button.dataset.droneId as DroneId;
+        this.setSelectedDrone(id);
+        callbacks.onSelectDrone(id);
+      });
     });
   }
 
@@ -48,7 +51,20 @@ export class AppUI {
     this.require("selection-label").textContent = selection.label;
     this.require("latitude-value").textContent = formatCoordinate(selection.centerLat, "N", "S");
     this.require("longitude-value").textContent = formatCoordinate(selection.centerLon, "E", "W");
-    this.require<HTMLInputElement>("search-input").placeholder = `${selection.centerLat.toFixed(4)}, ${selection.centerLon.toFixed(4)}`;
+  }
+
+  setSelectedDrone(id: DroneId): void {
+    const profile = DRONE_PROFILES.find((entry) => entry.id === id) ?? DRONE_PROFILES[0];
+    this.root.querySelectorAll<HTMLButtonElement>("[data-drone-id]").forEach((button) => {
+      const selected = button.dataset.droneId === profile.id;
+      button.classList.toggle("is-selected", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
+    this.require("selected-aircraft-name").textContent = profile.name;
+    this.require("prepare-aircraft-name").textContent = profile.name;
+    const credit = this.require<HTMLAnchorElement>("aircraft-attribution");
+    credit.textContent = profile.assetCredit;
+    credit.href = profile.assetCreditUrl;
   }
 
   setMapMode(mode: MapMode, tokenAvailable: boolean): void {
@@ -120,20 +136,36 @@ export class AppUI {
     this.require("vertical-value").textContent = `${telemetry.verticalSpeed >= 0 ? "+" : ""}${telemetry.verticalSpeed.toFixed(1)}`;
     this.require("mission-time").textContent = formatTime(mission.elapsed);
     this.require("fps-value").textContent = `${Math.round(telemetry.fps)} FPS`;
-    this.require("cargo-state").textContent = mission.cargoAvailable
-      ? "ГОТОВ К СБРОСУ"
-      : mission.cargo?.active
-        ? "ГРУЗ В ВОЗДУХЕ"
-        : "КОНТЕЙНЕР СБРОШЕН";
-    this.require("drop-prompt").classList.toggle("is-ready", mission.cargoAvailable);
     this.require("stream-warning").classList.toggle("is-visible", telemetry.streamingWarning);
     this.require("collision-mode").textContent = telemetry.collisionMode === "cruise" ? "CRUISE" : "PROXIMITY";
     this.require("sample-rate").textContent = `${telemetry.loadedChunks} CHUNKS`;
+    this.require("integrity-value").textContent = `${Math.ceil(telemetry.integrity)}%`;
+    this.require("integrity-bar").style.width = `${telemetry.integrity}%`;
+    this.root.querySelectorAll<HTMLElement>("[data-target-pip]").forEach((pip, index) => {
+      pip.dataset.state = index < mission.targetsDestroyed
+        ? "destroyed"
+        : index === mission.targetsDestroyed
+          ? "active"
+          : "pending";
+    });
+    const threat = this.require("threat-chip");
+    threat.dataset.level = telemetry.threatLevel;
+    this.root.dataset.threat = telemetry.threatLevel;
+    threat.setAttribute("aria-label", telemetry.threatLevel === "missile"
+      ? `Ракет в воздухе: ${telemetry.activeMissiles}`
+      : telemetry.threatLevel === "tracking" ? "ПВО сопровождает цель" : "ПВО не сопровождает цель");
+    this.require("threat-value").textContent = telemetry.activeMissiles > 0
+      ? "•".repeat(Math.min(3, telemetry.activeMissiles))
+      : "";
   }
 
   setCameraMode(mode: CameraMode): void {
     this.require("camera-mode").textContent = mode === "chase" ? "CHASE CAM" : "FPV OPTICS";
     this.root.dataset.camera = mode;
+  }
+
+  setCinematic(active: boolean): void {
+    this.root.dataset.cinematic = String(active);
   }
 
   showPaused(): void {
@@ -153,7 +185,7 @@ export class AppUI {
     this.require("result-title").textContent = mission.resultTitle;
     this.require("result-detail").textContent = mission.resultDetail;
     this.require("result-score").textContent = String(mission.score).padStart(4, "0");
-    this.require("result-distance").textContent = mission.impactDistance === null ? "—" : `${Math.round(mission.impactDistance)} м`;
+    this.require("result-distance").textContent = String(mission.respawns);
     this.require("result-time").textContent = formatTime(mission.elapsed);
     this.resultsScreen.dataset.result = mission.status;
     this.root.dataset.phase = "results";
@@ -165,11 +197,6 @@ export class AppUI {
     this.toast.dataset.tone = tone;
     this.toast.classList.add("is-visible");
     this.toastTimer = window.setTimeout(() => this.toast.classList.remove("is-visible"), 3400);
-  }
-
-  setSearchBusy(busy: boolean): void {
-    this.require<HTMLButtonElement>("search-button").disabled = busy;
-    this.require("search-button-label").textContent = busy ? "ПОИСК…" : "НАЙТИ";
   }
 
   private setVisible(element: HTMLElement, visible: boolean): void {
@@ -214,42 +241,43 @@ function template(): string {
 
     <main id="selection-screen" class="selection-screen" aria-hidden="false">
       <section class="mission-brief">
-        <p class="eyebrow"><span>01</span> ВЫБОР ЛЁТНОЙ ЗОНЫ</p>
-        <h1>Выбери<br /><em>своё небо.</em></h1>
-        <p class="lede">Любая точка мира становится короткой авиационной миссией. Укажи сектор — бортовая система подготовит рельеф и маршрут.</p>
+        <p class="eyebrow"><span>01</span> ВЫБОР БЕСПИЛОТНИКА</p>
+        <h1>Выбери<br /><em>свой БПЛА.</em></h1>
+        <p class="lede">Короткий боевой маршрут над городской застройкой Большого Сочи. Найди белые промышленные контейнеры и прорвись через зону ПВО.</p>
 
-        <form id="search-form" class="location-search">
-          <label for="search-input">МЕСТО ИЛИ КООРДИНАТЫ</label>
-          <div class="search-row">
-            <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="43.5855, 39.7231" />
-            <button id="search-button" type="submit"><span id="search-button-label">НАЙТИ</span><i aria-hidden="true">↗</i></button>
-          </div>
-          <small>Можно также кликнуть по карте</small>
-        </form>
+        <div class="drone-grid" role="group" aria-label="Выбор беспилотника">
+          ${droneCards()}
+        </div>
+        <div class="hangar-controls" aria-label="Управление беспилотником">
+          <span><kbd>W · S</kbd> высота</span>
+          <span><kbd>A · D</kbd> поворот</span>
+          <span><kbd>МЫШЬ</kbd> точное управление</span>
+          <span><kbd>SHIFT · CTRL</kbd> тяга</span>
+        </div>
 
         <div class="sector-readout">
           <div class="sector-heading">
-            <span>ВЫБРАННЫЙ СЕКТОР</span>
-            <strong>20 × 20 KM</strong>
+            <span>СЦЕНАРИЙ</span>
+            <strong>8 × 8 KM</strong>
           </div>
-          <div id="selection-label" class="sector-name">Сочи · тестовый сектор</div>
+          <div id="selection-label" class="sector-name">Центральный Сочи · побережье и горы</div>
           <div class="coordinate-grid">
             <div><span>LAT</span><strong id="latitude-value">43.5855° N</strong></div>
             <div><span>LON</span><strong id="longitude-value">39.7231° E</strong></div>
-            <div><span>MISSION</span><strong>AIR DROP</strong></div>
+            <div><span>РОЛЬ</span><strong>БПЛА</strong></div>
           </div>
         </div>
 
         <button id="prepare-button" class="primary-action" type="button">
-          <span><small>ПОДГОТОВИТЬ</small>СЕКТОР ПОЛЁТА</span>
+          <span><small id="selected-aircraft-name">KITE-01</small>ЗАПУСТИТЬ МИССИЮ</span>
           <b aria-hidden="true">→</b>
         </button>
       </section>
 
-      <aside class="map-hint">
+      <aside class="scenario-hint">
         <span class="hint-line"></span>
-        <div><strong>КЛИК</strong><small>новый центр сектора</small></div>
-        <div><strong>DRAG / SCROLL</strong><small>обзор земного шара</small></div>
+        <div><strong>БЕЛЫЕ КАНИСТРЫ</strong><small>единственная наземная цель</small></div>
+        <div><strong>ПВО · ИИ</strong><small>ракеты и трассирующие пули</small></div>
       </aside>
     </main>
 
@@ -264,7 +292,7 @@ function template(): string {
           <div data-prepare-step data-state="active"><i>01</i><span>ГЕОСЕТКА</span></div>
           <div data-prepare-step data-state="idle"><i>02</i><span>РЕЛЬЕФ</span></div>
           <div data-prepare-step data-state="idle"><i>03</i><span>OSM-СЦЕНА</span></div>
-          <div data-prepare-step data-state="idle"><i>04</i><span>KITE-01</span></div>
+          <div data-prepare-step data-state="idle"><i>04</i><span id="prepare-aircraft-name">KITE-01</span></div>
         </div>
         <div id="prepare-error" class="prepare-error is-hidden">
           <strong>КАНАЛ ДАННЫХ НЕДОСТУПЕН</strong>
@@ -275,27 +303,35 @@ function template(): string {
     </section>
 
     <section id="flight-hud" class="flight-hud is-hidden" aria-hidden="true">
-      <div class="objective-chip"><i></i><span>ЗАДАЧА</span><strong>ДОСТАВИТЬ КОНТЕЙНЕР В ЗОНУ</strong><time id="mission-time">00:00</time></div>
+      <div class="mission-instruments">
+        <div class="target-progress" aria-label="Прогресс уничтожения целей">
+          <i data-target-pip data-state="active"></i>
+          <i data-target-pip data-state="pending"></i>
+          <i data-target-pip data-state="pending"></i>
+          <i data-target-pip data-state="pending"></i>
+          <i data-target-pip data-state="pending"></i>
+        </div>
+        <time id="mission-time">00:00</time>
+      </div>
+      <div id="threat-chip" class="threat-chip" data-level="clear" aria-label="Состояние ПВО">
+        <i></i><b></b><span id="threat-value"></span>
+      </div>
       <div class="telemetry-left">
         <div class="metric metric-primary"><span>ВОЗДУШНАЯ СКОРОСТЬ</span><div><strong id="speed-value">000</strong><em>KM/H</em></div></div>
         <div class="metric metric-primary"><span>ВЫСОТА AGL</span><div><strong id="altitude-value">0000</strong><em>M</em></div></div>
         <div class="metric-inline"><span>V/S</span><strong id="vertical-value">+0.0</strong><em>M/S</em></div>
         <div class="throttle"><div><span>THR</span><strong id="throttle-value">64%</strong></div><i><b id="throttle-bar"></b></i></div>
+        <div class="integrity"><div><span>ЦЕЛОСТНОСТЬ</span><strong id="integrity-value">100%</strong></div><i><b id="integrity-bar"></b></i></div>
       </div>
       <div class="nav-right">
         <div class="nav-heading"><span>HDG</span><strong id="heading-value">000</strong><em>°</em></div>
-        <div class="nav-target"><span>TARGET RANGE</span><strong id="distance-value">6.0 KM</strong></div>
-        <div class="cargo-readout"><span>CARGO 01</span><strong id="cargo-state">ГОТОВ К СБРОСУ</strong></div>
-        <div class="system-row"><span id="hud-map-mode">GEN WORLD</span><span id="fps-value">60 FPS</span><span id="collision-mode">CRUISE</span><span id="sample-rate">0 CHUNKS</span></div>
+        <div class="nav-target"><span aria-hidden="true">◇</span><strong id="distance-value">6.0 KM</strong></div>
+        <div class="system-row" aria-hidden="true"><span id="hud-map-mode">GEN WORLD</span><span id="fps-value">60 FPS</span><span id="collision-mode">CRUISE</span><span id="sample-rate">0 CHUNKS</span></div>
       </div>
       <div class="flight-reticle" aria-hidden="true"><span></span><i></i><b></b></div>
-      <div id="drop-prompt" class="drop-prompt is-ready"><kbd>SPACE</kbd><span>СБРОСИТЬ ГРУЗ</span></div>
-      <div class="control-strip">
-        <span><kbd>W S</kbd> ТАНГАЖ</span><span><kbd>A D</kbd> КРЕН</span><span><kbd>Q E</kbd> РЫСКАНИЕ</span><span><kbd>⇧ CTRL</kbd> ТЯГА</span><span><kbd>C</kbd> КАМЕРА</span>
-      </div>
-      <div class="camera-chip"><span id="camera-mode">CHASE CAM</span><small>CAM 01</small></div>
-      <div id="stream-warning" class="stream-warning">△ ДЕКОР СЕКТОРА ДОГРУЖАЕТСЯ</div>
-      <div class="map-attribution">© OpenStreetMap contributors · Copernicus DEM · ESA WorldCover</div>
+      <div class="camera-chip diagnostic-only"><span id="camera-mode">CHASE CAM</span><small>CAM 01</small></div>
+      <div id="stream-warning" class="stream-warning" aria-label="Загрузка окружения"><i></i></div>
+      <div class="map-attribution">© OpenStreetMap contributors · Overture Maps Foundation · Copernicus DEM · ESA WorldCover · <a id="aircraft-attribution" href="${DRONE_PROFILES[0].assetCreditUrl}" target="_blank" rel="noreferrer">${DRONE_PROFILES[0].assetCredit}</a></div>
     </section>
 
     <section id="pause-screen" class="modal-layer is-hidden" aria-hidden="true">
@@ -312,14 +348,34 @@ function template(): string {
       <div class="modal-card result-card">
         <p id="result-kicker" class="eyebrow"><span>03</span> МИССИЯ ВЫПОЛНЕНА</p>
         <h2 id="result-title">ТОЧНАЯ ДОСТАВКА</h2>
-        <p id="result-detail">Отклонение 42 м · время 01:18</p>
+        <p id="result-detail">Белые канистры обнаружены · время 01:18</p>
         <div class="result-score"><span>MISSION SCORE</span><strong id="result-score">0874</strong></div>
-        <div class="result-stats"><div><span>ОТКЛОНЕНИЕ</span><strong id="result-distance">42 м</strong></div><div><span>ВРЕМЯ</span><strong id="result-time">01:18</strong></div></div>
+        <div class="result-stats"><div><span>ПОТЕРЯНО БПЛА</span><strong id="result-distance">5</strong></div><div><span>ВРЕМЯ</span><strong id="result-time">01:18</strong></div></div>
         <button id="result-restart-button" class="primary-action compact" type="button"><span>ПОВТОРИТЬ МИССИЮ</span><b>↻</b></button>
-        <button id="back-button" class="text-action" type="button">ВЫБРАТЬ ДРУГОЙ СЕКТОР</button>
+        <button id="back-button" class="text-action" type="button">ВЫБРАТЬ ДРУГОЙ БПЛА</button>
       </div>
     </section>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   `;
+}
+
+function droneCards(): string {
+  return DRONE_PROFILES.map((profile, index) => `
+    <button
+      class="drone-card${index === 0 ? " is-selected" : ""}"
+      type="button"
+      data-drone-id="${profile.id}"
+      data-silhouette="${profile.silhouette}"
+      aria-pressed="${index === 0}"
+      style="--drone-accent:#${profile.accentColor.toString(16).padStart(6, "0")}"
+    >
+      <span class="drone-index">0${index + 1}</span>
+      <span class="drone-silhouette" aria-hidden="true"><i></i><b></b></span>
+      <strong>${profile.name}</strong>
+      <em>${profile.callsign} · ${profile.role}</em>
+      <small>${profile.description}</small>
+      <span class="drone-stats"><i>${Math.round(profile.cruiseSpeed * 3.6)} KM/H</i><i>${profile.maxIntegrity} HP</i><i>${profile.agilityLabel}</i></span>
+    </button>
+  `).join("");
 }

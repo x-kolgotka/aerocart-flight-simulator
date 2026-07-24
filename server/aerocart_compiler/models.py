@@ -6,8 +6,8 @@ from pydantic import BaseModel, Field
 class BuildAreaRequest(BaseModel):
     centerLat: float = Field(ge=-85, le=85)
     centerLon: float = Field(ge=-180, le=180)
-    sizeKm: Literal[20] = 20
-    generatorVersion: str = "2.2.3"
+    sizeKm: Literal[60] = 60
+    generatorVersion: str = "3.0.0"
     allowSynthetic: bool = False
 
 

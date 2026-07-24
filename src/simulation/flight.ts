@@ -14,14 +14,17 @@ import {
 
 const GRAVITY = 9.81;
 
-export function createInitialFlightState(spawn: Vec3): FlightState {
+export function createInitialFlightState(spawn: Vec3, target?: Vec3, cruiseSpeed = 72): FlightState {
+  const deltaX = (target?.x ?? spawn.x) - spawn.x;
+  const deltaY = (target?.y ?? spawn.y + 1) - spawn.y;
+  const yaw = Math.atan2(deltaX, deltaY);
   return {
     position: { ...spawn },
     previousPosition: { ...spawn },
-    velocity: { x: 0, y: 72, z: 0 },
+    velocity: { x: Math.sin(yaw) * cruiseSpeed, y: Math.cos(yaw) * cruiseSpeed, z: 0 },
     pitch: 0.025,
     roll: 0,
-    yaw: 0,
+    yaw,
     pitchRate: 0,
     rollRate: 0,
     yawRate: 0,
@@ -38,12 +41,16 @@ export function stepFlight(state: FlightState, controls: ControlState, dt: numbe
   const speed = Math.max(1, length(state.velocity));
   const authority = 0.42 + smoothstep(25, 55, speed) * 0.58;
   const bankTurnRate = (Math.sin(state.roll) * GRAVITY) / speed;
+  const desiredPitch = 0.035 + controls.pitch * 0.48;
+  const desiredRoll = controls.roll * 0.78;
+  const pitchError = desiredPitch - state.pitch;
+  const rollError = wrapAngle(desiredRoll - state.roll);
 
-  state.pitchRate = expLerp(state.pitchRate, controls.pitch * 0.62 * authority, 5.2, dt);
-  state.rollRate = expLerp(state.rollRate, controls.roll * 1.05 * authority, 6.2, dt);
-  state.yawRate = expLerp(state.yawRate, controls.yaw * 0.4 * authority + bankTurnRate, 4.2, dt);
-  state.pitch = clamp(state.pitch + state.pitchRate * dt, -1.08, 1.08);
-  state.roll = wrapAngle(state.roll + state.rollRate * dt);
+  state.pitchRate = expLerp(state.pitchRate, pitchError * 2.8 * authority, 6.4, dt);
+  state.rollRate = expLerp(state.rollRate, rollError * 3.2 * authority, 7.2, dt);
+  state.yawRate = expLerp(state.yawRate, controls.yaw * 0.58 * authority + bankTurnRate * 1.45, 5.3, dt);
+  state.pitch = clamp(state.pitch + state.pitchRate * dt, -0.82, 0.82);
+  state.roll = clamp(wrapAngle(state.roll + state.rollRate * dt), -1.02, 1.02);
   state.yaw = wrapAngle(state.yaw + state.yawRate * dt);
   state.throttle = clamp(state.throttle + controls.throttle * 0.26 * dt, 0, 1);
 

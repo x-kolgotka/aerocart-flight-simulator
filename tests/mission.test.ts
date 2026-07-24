@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { createInitialFlightState } from "../src/simulation/flight";
-import { createMissionState, formatTime, releaseCargo, resolveImpact, stepCargo } from "../src/simulation/mission";
+import {
+  completeCanisterMission,
+  createMissionState,
+  formatTime,
+  releaseCargo,
+  resolveImpact,
+  stepCargo,
+} from "../src/simulation/mission";
 
 describe("cargo mission", () => {
   it("drops cargo on a ballistic path", () => {
@@ -36,5 +43,19 @@ describe("cargo mission", () => {
   it("formats mission time", () => {
     expect(formatTime(0)).toBe("00:00");
     expect(formatTime(78.9)).toBe("01:18");
+  });
+
+  it("completes the scenario only after the full multi-sortie target series", () => {
+    const mission = createMissionState(5);
+    mission.elapsed = 64;
+    mission.targetsDestroyed = 5;
+    mission.respawns = 6;
+
+    completeCanisterMission(mission);
+
+    expect(mission.status).toBe("success");
+    expect(mission.resultTitle).toBe("СЕРИЯ ЗАВЕРШЕНА");
+    expect(mission.resultDetail).toContain("5 из 5");
+    expect(mission.score).toBeGreaterThan(700);
   });
 });

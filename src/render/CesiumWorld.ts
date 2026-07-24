@@ -71,7 +71,7 @@ export class CesiumWorld {
 
   flyToSelection(selection: AreaSelection, duration = 1.8): void {
     this.viewer.camera.flyTo({
-      destination: Cartesian3.fromDegrees(selection.centerLon, selection.centerLat, 28_500),
+      destination: Cartesian3.fromDegrees(selection.centerLon, selection.centerLat, selection.sizeKm * 1_450),
       orientation: { heading: 0, pitch: CesiumMath.toRadians(-66), roll: 0 },
       duration,
     });
@@ -119,6 +119,14 @@ export class CesiumWorld {
   async geocode(query: string, token: string): Promise<{ latitude: number; longitude: number; label: string } | null> {
     const coordinates = parseCoordinates(query);
     if (coordinates) return { ...coordinates, label: `${coordinates.latitude.toFixed(4)}, ${coordinates.longitude.toFixed(4)}` };
+    if (/^(сочи|sochi|большой сочи)$/i.test(query.trim())) {
+      const selection = defaultSelection();
+      return {
+        latitude: selection.centerLat,
+        longitude: selection.centerLon,
+        label: selection.label,
+      };
+    }
     if (!token) return null;
     const service = new IonGeocoderService({
       scene: this.viewer.scene,
@@ -145,7 +153,12 @@ export class CesiumWorld {
 }
 
 export function defaultSelection(): AreaSelection {
-  return { centerLat: 46.8182, centerLon: 8.2275, sizeKm: 20, label: "Альпы · процедурный сектор" };
+  return {
+    centerLat: 43.5855,
+    centerLon: 39.7231,
+    sizeKm: 60,
+    label: "Центральный Сочи · побережье и горы",
+  };
 }
 
 function areaBounds(selection: AreaSelection): { west: number; south: number; east: number; north: number } {

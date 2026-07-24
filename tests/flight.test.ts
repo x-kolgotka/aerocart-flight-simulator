@@ -24,8 +24,18 @@ describe("flight simulation", () => {
     expect(state.throttle).toBeGreaterThan(.8);
   });
 
+  it("points the aircraft toward a spawn-independent target", () => {
+    const state = createInitialFlightState(
+      { x: 6_000, y: 2_000, z: 900 },
+      { x: 0, y: 0, z: 100 },
+    );
+    expect(state.velocity.x).toBeLessThan(0);
+    expect(state.velocity.y).toBeLessThan(0);
+    expect(state.yaw).not.toBe(0);
+  });
+
   it("fails only after the out-of-bounds grace period", () => {
-    const state = createInitialFlightState({ x: 11000, y: 0, z: 850 });
+    const state = createInitialFlightState({ x: 31_000, y: 0, z: 850 });
     for (let frame = 0; frame < Math.floor((OUT_OF_BOUNDS_GRACE_SECONDS - .2) * 60); frame += 1) {
       stepFlight(state, neutral, 1 / 60);
     }

@@ -2,13 +2,16 @@ import { DELIVERY_LIMIT_M } from "../config/constants";
 import type { CargoState, FlightState, MissionState, Vec3 } from "../types";
 import { add, clamp, distance2d, scale } from "./math";
 
-export function createMissionState(): MissionState {
+export function createMissionState(targetCount = 5): MissionState {
   return {
     status: "active",
     cargoAvailable: true,
     cargo: null,
     elapsed: 0,
     impactDistance: null,
+    targetsDestroyed: 0,
+    targetCount,
+    respawns: 0,
     score: 0,
     resultTitle: "",
     resultDetail: "",
@@ -52,6 +55,20 @@ export function failMission(mission: MissionState, title: string, detail: string
   mission.resultTitle = title;
   mission.resultDetail = detail;
   mission.score = 0;
+  return mission;
+}
+
+export function completeCanisterMission(mission: MissionState): MissionState {
+  const score = Math.round(clamp(
+    1500 - mission.elapsed * 0.9 - mission.respawns * 55,
+    100,
+    1500,
+  ));
+  mission.status = "success";
+  mission.impactDistance = 0;
+  mission.score = score;
+  mission.resultTitle = "СЕРИЯ ЗАВЕРШЕНА";
+  mission.resultDetail = `${mission.targetsDestroyed} из ${mission.targetCount} групп уничтожено · потеряно БПЛА: ${mission.respawns}`;
   return mission;
 }
 

@@ -7,7 +7,7 @@ export interface CompilerProgress {
 }
 
 const DEFAULT_COMPILER_URL = "http://127.0.0.1:8000";
-const GENERATOR_VERSION = "2.2.3";
+const GENERATOR_VERSION = "4.2.0-sochi";
 
 export class MapCompilerClient {
   constructor(private readonly baseUrl = import.meta.env.VITE_COMPILER_URL?.trim() || DEFAULT_COMPILER_URL) {}
@@ -40,9 +40,10 @@ export class MapCompilerClient {
     const manifestResponse = await fetch(absoluteUrl(this.baseUrl, job.manifestUrl));
     if (!manifestResponse.ok) throw new Error("Не удалось загрузить манифест сгенерированной карты");
     const manifest = await manifestResponse.json() as GeneratedAreaManifest;
+    if (manifest.schemaVersion !== 2) throw new Error("Устаревший кэш карты. Пересоберите сектор актуальным генератором.");
     manifest.heightmap.url = absoluteUrl(this.baseUrl, manifest.heightmap.url);
     if (manifest.landcover) manifest.landcover.url = absoluteUrl(this.baseUrl, manifest.landcover.url);
-    manifest.featuresUrl = absoluteUrl(this.baseUrl, manifest.featuresUrl);
+    for (const chunk of manifest.chunks) chunk.featuresUrl = absoluteUrl(this.baseUrl, chunk.featuresUrl);
     return manifest;
   }
 
@@ -51,8 +52,8 @@ export class MapCompilerClient {
       const events = new EventSource(`${this.baseUrl}/api/builds/${encodeURIComponent(job.id)}/events`);
       const timeout = window.setTimeout(() => {
         events.close();
-        reject(new Error("Компиляция карты превысила лимит 240 секунд"));
-      }, 240_000);
+        reject(new Error("Компиляция большой карты Сочи превысила лимит 10 минут"));
+      }, 600_000);
       events.onmessage = (event) => {
         const next = JSON.parse(event.data) as BuildJob;
         report({ progress: Math.min(0.92, Math.max(0.03, next.progress)), label: statusLabel(next.status), detail: next.detail });

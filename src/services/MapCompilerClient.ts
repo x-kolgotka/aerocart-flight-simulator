@@ -6,7 +6,7 @@ export interface CompilerProgress {
   detail: string;
 }
 
-const DEFAULT_COMPILER_URL = "http://127.0.0.1:8000";
+const DEFAULT_COMPILER_URL = `${location.protocol}//${location.hostname}:8000`;
 const GENERATOR_VERSION = "4.2.0-sochi";
 
 export class MapCompilerClient {

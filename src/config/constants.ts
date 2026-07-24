@@ -10,4 +10,4 @@ export const OUT_OF_BOUNDS_GRACE_SECONDS = 5;
 export const COLLISION_GRACE_SECONDS = 3;
 export const LOD_COLLISION_GRACE_SECONDS = 1;
 export const STORAGE_KEY = "aerocart:last-area:v2";
-export const CESIUM_TOKEN = import.meta.env.VITE_CESIUM_ION_TOKEN?.trim() ?? "";
+export const CESIUM_TOKEN = import.meta.env?.VITE_CESIUM_ION_TOKEN?.trim() ?? "";

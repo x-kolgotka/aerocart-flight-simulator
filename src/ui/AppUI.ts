@@ -1,5 +1,6 @@
 import { DRONE_PROFILES } from "../config/drones";
-import type { AreaSelection, CameraMode, DroneId, MapMode, MissionState, Telemetry } from "../types";
+import type { AreaSelection, CameraMode, DroneId, MapMode, MissionState, PlayerRole, Telemetry } from "../types";
+import type { MatchSnapshot } from "../multiplayer/protocol";
 import { formatTime } from "../simulation/mission";
 
 export interface UICallbacks {
@@ -9,6 +10,10 @@ export interface UICallbacks {
   onBackToMap: () => void;
   onResume: () => void;
   onUseFallback: () => void;
+  onConnectLan: (name: string) => void;
+  onSelectRole: (role: PlayerRole) => void;
+  onReadyLan: () => void;
+  onStartLan: () => void;
 }
 
 export class AppUI {
@@ -38,6 +43,12 @@ export class AppUI {
     this.require("pause-back-button").addEventListener("click", callbacks.onBackToMap);
     this.require("resume-button").addEventListener("click", callbacks.onResume);
     this.require("fallback-button").addEventListener("click", callbacks.onUseFallback);
+    this.require("lan-connect-button").addEventListener("click", () => callbacks.onConnectLan(this.require<HTMLInputElement>("lan-name").value));
+    this.require("lan-ready-button").addEventListener("click", callbacks.onReadyLan);
+    this.require("lan-start-button").addEventListener("click", callbacks.onStartLan);
+    this.root.querySelectorAll<HTMLButtonElement>("[data-role]").forEach((button) => {
+      button.addEventListener("click", () => callbacks.onSelectRole(button.dataset.role as PlayerRole));
+    });
     this.root.querySelectorAll<HTMLButtonElement>("[data-drone-id]").forEach((button) => {
       button.addEventListener("click", () => {
         const id = button.dataset.droneId as DroneId;
@@ -65,6 +76,26 @@ export class AppUI {
     const credit = this.require<HTMLAnchorElement>("aircraft-attribution");
     credit.textContent = profile.assetCredit;
     credit.href = profile.assetCreditUrl;
+  }
+
+  setSelectedRole(role: PlayerRole): void {
+    this.root.querySelectorAll<HTMLButtonElement>("[data-role]").forEach((button) => {
+      const selected = button.dataset.role === role;
+      button.classList.toggle("is-selected", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
+  }
+
+  updateLanLobby(snapshot: MatchSnapshot, localPlayerId: string | null, host: boolean, connected: boolean): void {
+    this.require("lan-status").textContent = connected ? "LAN ПОДКЛЮЧЕН" : "LAN НЕ ПОДКЛЮЧЕН";
+    this.require<HTMLButtonElement>("lan-connect-button").disabled = connected;
+    const drones = snapshot.players.filter((player) => player.role === "drone").length;
+    const defenses = snapshot.players.filter((player) => player.role === "air-defense").length;
+    this.require("lan-roster").textContent = `БПЛА ${drones}/10 · ПВО ${defenses}/5`;
+    const local = snapshot.players.find((player) => player.id === localPlayerId);
+    this.require<HTMLButtonElement>("lan-ready-button").textContent = local?.ready ? "НЕ ГОТОВ" : "ГОТОВ";
+    this.require<HTMLButtonElement>("lan-start-button").disabled = !host || snapshot.phase !== "lobby";
+    this.require<HTMLButtonElement>("lan-start-button").classList.toggle("is-hidden", !host);
   }
 
   setMapMode(mode: MapMode, tokenAvailable: boolean): void {
@@ -272,6 +303,14 @@ function template(): string {
           <span><small id="selected-aircraft-name">KITE-01</small>ЗАПУСТИТЬ МИССИЮ</span>
           <b aria-hidden="true">→</b>
         </button>
+        <section class="lan-panel" aria-label="Локальная многопользовательская игра">
+          <div><strong id="lan-status">LAN НЕ ПОДКЛЮЧЕН</strong><small id="lan-roster">БПЛА 0/10 · ПВО 0/5</small></div>
+          <input id="lan-name" maxlength="20" value="Пилот" aria-label="Позывной" />
+          <div class="lan-role-row"><button type="button" data-role="drone" class="is-selected">БПЛА</button><button type="button" data-role="air-defense">ПВО</button></div>
+          <button id="lan-connect-button" class="text-action" type="button">ПОДКЛЮЧИТЬСЯ К LAN</button>
+          <button id="lan-ready-button" class="text-action" type="button">ГОТОВ</button>
+          <button id="lan-start-button" class="text-action is-hidden" type="button">ХОСТ: ЗАПУСТИТЬ РАУНД</button>
+        </section>
       </section>
 
       <aside class="scenario-hint">

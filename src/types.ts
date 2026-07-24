@@ -212,6 +212,7 @@ export interface ExplosiveBarrelState {
 
 export interface AirDefenseState {
   id: string;
+  operatorId?: string;
   position: Vec3;
   missileCooldown: number;
   tracerCooldown: number;
@@ -223,6 +224,7 @@ export interface AirDefenseState {
 export interface HomingMissileState {
   id: string;
   sourceId: string;
+  targetId?: string;
   position: Vec3;
   previousPosition: Vec3;
   velocity: Vec3;
@@ -243,7 +245,7 @@ export type CombatEvent =
   | { type: "missile-exploded"; position: Vec3; hit: boolean }
   | { type: "tracer-fired"; start: Vec3; end: Vec3; hit: boolean }
   | { type: "barrel-exploded"; position: Vec3; barrelId: string }
-  | { type: "drone-damaged"; amount: number; source: "missile" | "tracer" | "barrel" };
+  | { type: "drone-damaged"; amount: number; source: "missile" | "tracer" | "barrel"; targetId?: string };
 
 export interface CombatState {
   time: number;
@@ -263,6 +265,8 @@ export interface InputActions {
   toggleCamera: boolean;
   restart: boolean;
   pause: boolean;
+  firePrimary: boolean;
+  fireMissile: boolean;
 }
 
 export interface CollisionSample {

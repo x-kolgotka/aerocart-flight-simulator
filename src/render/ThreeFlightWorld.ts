@@ -22,6 +22,7 @@ import { CombatRenderer } from "./CombatRenderer";
 import { createProceduralBuildings, disposeProceduralBuildingResources } from "./ProceduralBuildings";
 import { createProceduralTerrainMaterial } from "./ProceduralTerrainMaterial";
 import { createRoadMesh, disposeRoadResources } from "./RoadGeometry";
+import type { NetworkDrone } from "../multiplayer/protocol";
 
 const INITIAL_FEATURE_RADIUS = 2_600;
 const FEATURE_STREAM_RADIUS = 2_200;
@@ -77,6 +78,7 @@ export class ThreeFlightWorld {
   private featureDataDirty = false;
   private readonly buildingCells = new Map<string, GeneratedBuilding[]>();
   private aircraft: THREE.Group | null = null;
+  private readonly networkAircraft = new Map<string, THREE.Mesh>();
   private propeller: THREE.Object3D | null = null;
   private propellerAngle = 0;
   private collisionProbes = createCollisionProbes(3.5, 2.5, 0.8);
@@ -244,6 +246,38 @@ export class ThreeFlightWorld {
         state.position.y + state.velocity.y * lookaheadSeconds,
         FEATURE_STREAM_RADIUS,
       );
+    }
+  }
+
+  updateNetworkAircraft(drones: NetworkDrone[], localPlayerId: string | null): void {
+    const liveIds = new Set(drones.filter((drone) => drone.playerId !== localPlayerId && drone.respawnAt === null).map((drone) => drone.playerId));
+    for (const [id, aircraft] of this.networkAircraft) {
+      if (liveIds.has(id)) continue;
+      this.scene.remove(aircraft);
+      aircraft.geometry.dispose();
+      (aircraft.material as THREE.Material).dispose();
+      this.networkAircraft.delete(id);
+    }
+    for (const drone of drones) {
+      if (drone.playerId === localPlayerId || drone.respawnAt !== null) continue;
+      let aircraft = this.networkAircraft.get(drone.playerId);
+      if (!aircraft) {
+        aircraft = new THREE.Mesh(
+          new THREE.ConeGeometry(1.25, 4.8, 4),
+          new THREE.MeshStandardMaterial({ color: 0x68d8b2, roughness: 0.48, metalness: 0.36 }),
+        );
+        aircraft.name = `Network drone ${drone.playerId}`;
+        this.networkAircraft.set(drone.playerId, aircraft);
+        this.scene.add(aircraft);
+      }
+      const basis = basisFromEuler(drone.flight.yaw, drone.flight.pitch, drone.flight.roll);
+      aircraft.matrix.makeBasis(
+        vectorToThree(basis.forward),
+        vectorToThree(basis.up),
+        vectorToThree({ x: -basis.right.x, y: -basis.right.y, z: -basis.right.z }),
+      );
+      aircraft.matrix.setPosition(pointToThree(drone.flight.position));
+      aircraft.matrixAutoUpdate = false;
     }
   }
 
@@ -1006,6 +1040,12 @@ export class ThreeFlightWorld {
       this.aircraft = null;
       this.propeller = null;
     }
+    for (const aircraft of this.networkAircraft.values()) {
+      this.scene.remove(aircraft);
+      aircraft.geometry.dispose();
+      (aircraft.material as THREE.Material).dispose();
+    }
+    this.networkAircraft.clear();
     this.buildingCells.clear();
     this.loadedFeatureChunks.clear();
     this.featureChunkLoads.clear();

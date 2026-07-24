@@ -45,6 +45,8 @@ export class KeyboardInput {
       toggleCamera: this.consume("KeyC"),
       restart: this.consume("KeyR"),
       pause: this.consume("Escape"),
+      firePrimary: this.consume("KeyF"),
+      fireMissile: this.consume("Space"),
     };
     return actions;
   }
@@ -110,6 +112,8 @@ export class KeyboardInput {
       toggleCamera: false,
       restart: false,
       pause: false,
+      firePrimary: false,
+      fireMissile: false,
     };
   }
 }

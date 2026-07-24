@@ -16,6 +16,8 @@ import {
   stepCombat,
 } from "./simulation/combat";
 import { MapCompilerClient } from "./services/MapCompilerClient";
+import { MultiplayerClient } from "./services/MultiplayerClient";
+import type { MatchSnapshot } from "./multiplayer/protocol";
 import type {
   AppPhase,
   AreaSelection,
@@ -38,6 +40,7 @@ class AerocartApp {
   private readonly flightWorld: ThreeFlightWorld;
   private readonly compiler = new MapCompilerClient();
   private readonly input = new KeyboardInput();
+  private readonly multiplayer: MultiplayerClient;
   private phase: AppPhase = "select";
   private readonly selection: AreaSelection = defaultSelection();
   private loadout: SessionLoadout = { role: "drone", droneId: DEFAULT_DRONE_ID };
@@ -53,6 +56,12 @@ class AerocartApp {
   private running = true;
   private respawnTimer = 0;
   private pendingMissionComplete = false;
+  private multiplayerSnapshot: MatchSnapshot | null = null;
+  private multiplayerPlayerId: string | null = null;
+  private multiplayerHost = false;
+  private multiplayerConnected = false;
+  private multiplayerJoined = false;
+  private multiplayerName = "Пилот";
 
   constructor(root: HTMLElement) {
     this.ui = new AppUI(root);
@@ -61,17 +70,47 @@ class AerocartApp {
     if (!cesiumContainer || !threeContainer) throw new Error("Не найдены контейнеры трёхмерной сцены");
     this.globe = new CesiumWorld(cesiumContainer, CESIUM_TOKEN);
     this.flightWorld = new ThreeFlightWorld(threeContainer);
+    this.multiplayer = new MultiplayerClient({
+      onWelcome: (playerId, host) => {
+        this.multiplayerPlayerId = playerId;
+        this.multiplayerHost = host;
+        if (this.multiplayerJoined) this.multiplayer.join(this.multiplayerName, this.loadout.role, this.loadout.droneId);
+      },
+      onSnapshot: (snapshot) => this.handleMultiplayerSnapshot(snapshot),
+      onError: (message) => this.ui.showToast(message, "warning"),
+      onConnection: (connected) => {
+        this.multiplayerConnected = connected;
+        this.updateMultiplayerUi();
+      },
+    });
     this.ui.bind({
       onPrepare: () => void this.prepareArea(false),
       onSelectDrone: (droneId) => {
-        this.loadout = { role: "drone", droneId };
+        this.loadout = { ...this.loadout, droneId };
+        if (this.multiplayerJoined) this.multiplayer.setLoadout(this.loadout.role, droneId);
       },
       onRestart: () => this.restartMission(),
       onBackToMap: () => this.backToMap(),
       onResume: () => this.resumeFlight(),
       onUseFallback: () => void this.prepareArea(true),
+      onConnectLan: (name) => {
+        this.multiplayerJoined = true;
+        this.multiplayerName = name;
+        this.multiplayer.connect();
+      },
+      onSelectRole: (role) => {
+        this.loadout = { ...this.loadout, role };
+        this.ui.setSelectedRole(role);
+        if (this.multiplayerJoined) this.multiplayer.setLoadout(role, this.loadout.droneId);
+      },
+      onReadyLan: () => {
+        const ready = !this.multiplayerSnapshot?.players.find((player) => player.id === this.multiplayerPlayerId)?.ready;
+        this.multiplayer.setReady(ready);
+      },
+      onStartLan: () => this.multiplayer.start(),
     });
     this.ui.setSelectedDrone(this.loadout.droneId);
+    this.ui.setSelectedRole(this.loadout.role);
   }
 
   async start(): Promise<void> {
@@ -89,6 +128,7 @@ class AerocartApp {
   destroy(): void {
     this.running = false;
     this.input.destroy();
+    this.multiplayer.disconnect();
     this.globe.destroy();
     this.flightWorld.destroy();
   }
@@ -116,6 +156,18 @@ class AerocartApp {
       else if (this.phase === "paused") this.resumeFlight();
     }
     if (this.phase === "flight" && this.flight && this.mission && this.preparedArea) {
+      if (this.multiplayerSnapshot?.phase === "active") {
+        this.advanceMultiplayer(actions.controls, actions.firePrimary, actions.fireMissile, frameDelta);
+        this.flightWorld.updateAircraft(this.flight, this.cameraMode, frameDelta);
+        this.flightWorld.updateNetworkAircraft(this.multiplayerSnapshot.drones, this.multiplayerPlayerId);
+        this.hudAccumulator += frameDelta;
+        if (this.hudAccumulator >= 0.1) {
+          this.hudAccumulator %= 0.1;
+          this.ui.updateHud(this.telemetry(), this.mission);
+        }
+        this.flightWorld.render();
+        return;
+      }
       if (actions.restart) this.restartMission();
       if (actions.toggleCamera && this.respawnTimer <= 0) {
         this.cameraMode = this.cameraMode === "chase" ? "fpv" : "chase";
@@ -304,6 +356,14 @@ class AerocartApp {
 
   private startMission(): void {
     if (!this.preparedArea) return;
+    if (this.multiplayerJoined) {
+      if (this.multiplayerHost) this.multiplayer.configureMatch(this.preparedArea.mapId, this.preparedArea.spawn, this.preparedArea.target);
+      this.multiplayer.setReady(true);
+      this.phase = "select";
+      this.ui.showSelection();
+      this.ui.showToast("Карта готова. Дождитесь остальных и запустите раунд у хоста.");
+      return;
+    }
     const drone = getDroneProfile(this.loadout.droneId);
     this.flightWorld.resetMissionVisuals();
     this.combat = this.flightWorld.createCombatScenario(
@@ -325,6 +385,63 @@ class AerocartApp {
     this.lastFrameTime = performance.now();
     this.ui.showFlight(this.cameraMode);
     this.ui.setCinematic(false);
+  }
+
+  private handleMultiplayerSnapshot(snapshot: MatchSnapshot): void {
+    this.multiplayerSnapshot = snapshot;
+    this.updateMultiplayerUi();
+    if (snapshot.phase === "active" && this.preparedArea && this.phase !== "flight") this.startMultiplayerMission();
+    if (snapshot.phase === "finished" && this.phase === "flight" && this.mission) {
+      this.mission.status = snapshot.winner === "drone" ? "success" : "failed";
+      this.mission.resultTitle = snapshot.winner === "drone" ? "БПЛА ВЫПОЛНИЛИ ЗАДАЧУ" : "ПВО УДЕРЖАЛО РАЙОН";
+      this.mission.resultDetail = "Сетевой раунд завершён";
+      this.finishMission();
+    }
+  }
+
+  private updateMultiplayerUi(): void {
+    this.ui.updateLanLobby(this.multiplayerSnapshot ?? {
+      phase: "lobby", elapsed: 0, remainingSeconds: 480, winner: null, players: [], drones: [], combat: null, target: null,
+    }, this.multiplayerPlayerId, this.multiplayerHost, this.multiplayerConnected);
+  }
+
+  private startMultiplayerMission(): void {
+    if (!this.preparedArea || !this.multiplayerSnapshot?.combat) return;
+    const localDrone = this.multiplayerSnapshot.drones.find((drone) => drone.playerId === this.multiplayerPlayerId)
+      ?? this.multiplayerSnapshot.drones[0];
+    if (!localDrone) return;
+    this.flightWorld.resetMissionVisuals();
+    this.flightWorld.createCombatScenario(this.preparedArea.spawn, this.preparedArea.target, localDrone.maxIntegrity);
+    this.combat = this.multiplayerSnapshot.combat;
+    this.flight = structuredClone(localDrone.flight);
+    this.mission = createMissionState(Math.ceil(this.combat.barrels.length / 3));
+    this.cameraMode = "chase";
+    this.flightWorld.startFlight();
+    this.phase = "flight";
+    this.ui.showFlight(this.cameraMode);
+  }
+
+  private advanceMultiplayer(controls: Parameters<typeof stepFlight>[1], firePrimary: boolean, fireMissile: boolean, dt: number): void {
+    const snapshot = this.multiplayerSnapshot;
+    if (!snapshot || !this.combat) return;
+    const local = snapshot.players.find((player) => player.id === this.multiplayerPlayerId);
+    const ownDrone = snapshot.drones.find((drone) => drone.playerId === this.multiplayerPlayerId);
+    const cameraDrone = ownDrone ?? snapshot.drones[0];
+    if (cameraDrone) this.flight = structuredClone(cameraDrone.flight);
+    if (!snapshot.combat) return;
+    this.combat = snapshot.combat;
+    if (this.mission) {
+      this.mission.elapsed = snapshot.elapsed;
+      this.mission.targetsDestroyed = destroyedCanisterGroups(snapshot.combat);
+    }
+    if (local?.role === "drone") this.multiplayer.controls(controls);
+    if (local?.role === "air-defense") {
+      const target = snapshot.drones.find((drone) => drone.respawnAt === null);
+      if (target && firePrimary) this.multiplayer.fire(target.playerId, "tracer");
+      if (target && fireMissile) this.multiplayer.fire(target.playerId, "missile");
+    }
+    const dronePosition = this.flight?.position ?? this.preparedArea?.spawn ?? { x: 0, y: 0, z: 0 };
+    this.flightWorld.updateCombatVisuals(this.combat, [], dronePosition, dt);
   }
 
   private restartMission(): void {

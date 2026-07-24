@@ -252,6 +252,14 @@ button { color: inherit; }
 .text-action { width: 100%; margin-top: 11px; padding: 11px; border: 1px solid var(--line); background: transparent; color: #b7d0cd; font-size: 8px; letter-spacing: .1em; cursor: pointer; }
 .text-action:hover { border-color: rgba(89,255,230,.55); color: var(--cyan); }
 .text-action.muted { color: #6e8583; }
+.lan-panel { margin-top: 13px; padding: 12px; border: 1px solid var(--line); background: rgba(2,17,19,.7); display: grid; gap: 8px; }
+.lan-panel > div:first-child { display: flex; justify-content: space-between; gap: 12px; font: 8px var(--mono); letter-spacing: .08em; color: var(--cyan); }
+.lan-panel small { color: var(--muted); }
+.lan-panel input { width: 100%; box-sizing: border-box; padding: 9px; border: 1px solid var(--line); background: rgba(255,255,255,.03); color: #e8f4ef; font: 9px var(--mono); }
+.lan-role-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.lan-role-row button { padding: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); font: 8px var(--mono); cursor: pointer; }
+.lan-role-row button.is-selected { border-color: rgba(89,255,230,.65); color: var(--cyan); background: rgba(89,255,230,.08); }
+.lan-panel .text-action { margin-top: 0; }
 .result-card > p:not(.eyebrow) { color: var(--muted); font-size: 10px; line-height: 1.5; }
 .result-score { margin: 25px 0 16px; padding: 16px; display: flex; align-items: end; justify-content: space-between; background: rgba(84,255,231,.055); border-left: 2px solid var(--cyan); }
 .result-score span { color: var(--muted); font-size: 8px; letter-spacing: .16em; }

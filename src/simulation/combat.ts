@@ -25,6 +25,18 @@ export interface CombatStepResult {
   destroyed: boolean;
 }
 
+export interface CombatTarget {
+  id: string;
+  flight: FlightState;
+  integrity: number;
+  maxIntegrity: number;
+}
+
+export interface MultiCombatStepResult {
+  events: CombatEvent[];
+  destroyedIds: string[];
+}
+
 export function createCombatState(
   spawn: Vec3,
   target: Vec3,
@@ -103,13 +115,33 @@ export function stepCombat(
   surfaceAt: SurfaceSampler,
   segmentBlocked: SegmentBlocker = () => false,
 ): CombatStepResult {
+  const target: CombatTarget = {
+    id: "solo",
+    flight,
+    integrity: state.integrity,
+    maxIntegrity: state.maxIntegrity,
+  };
+  const result = stepCombatTargets(state, [target], cargo, dt, surfaceAt, segmentBlocked);
+  state.integrity = target.integrity;
+  state.maxIntegrity = target.maxIntegrity;
+  return { events: result.events, destroyed: result.destroyedIds.length > 0 };
+}
+
+export function stepCombatTargets(
+  state: CombatState,
+  targets: CombatTarget[],
+  cargo: CargoState | null,
+  dt: number,
+  surfaceAt: SurfaceSampler,
+  segmentBlocked: SegmentBlocker = () => false,
+): MultiCombatStepResult {
   const events: CombatEvent[] = [];
   state.time += dt;
 
   const detonationQueue: ExplosiveBarrelState[] = [];
   for (const barrel of state.barrels) {
     if (barrel.exploded) continue;
-    if (distance3d(barrel.position, flight.position) <= 9.5) detonationQueue.push(barrel);
+    if (targets.some((target) => distance3d(barrel.position, target.flight.position) <= 9.5)) detonationQueue.push(barrel);
   }
   void cargo;
 
@@ -117,8 +149,11 @@ export function stepCombat(
     if (!defense.alive) continue;
     defense.missileCooldown -= dt;
     defense.tracerCooldown -= dt;
-    const horizontalRange = distance2d(defense.position, flight.position);
-    const altitude = flight.position.z - defense.position.z;
+    if (defense.operatorId) continue;
+    const target = nearestEngageableTarget(defense, targets);
+    if (!target) continue;
+    const horizontalRange = distance2d(defense.position, target.flight.position);
+    const altitude = target.flight.position.z - defense.position.z;
     const canEngage = state.time >= ENGAGEMENT_GRACE_SECONDS
       && altitude >= 25
       && horizontalRange <= MISSILE_RANGE;
@@ -126,13 +161,13 @@ export function stepCombat(
 
     const activeFromSite = state.missiles.filter((missile) => missile.active && missile.sourceId === defense.id).length;
     if (defense.missileCooldown <= 0 && activeFromSite < 1) {
-      launchMissile(state, defense, flight, events);
+      launchMissile(state, defense, target, events);
       defense.missileCooldown = 11.5 + deterministicNoise(defense.shotsFired, defense.position.x) * 3.2;
     }
 
     if (horizontalRange <= TRACER_RANGE && defense.tracerCooldown <= 0) {
       if (defense.burstShots <= 0) defense.burstShots = 3;
-      fireTracer(state, defense, flight, events);
+      fireTracer(state, defense, target, events);
       defense.burstShots -= 1;
       defense.tracerCooldown = defense.burstShots > 0
         ? 0.17
@@ -148,9 +183,12 @@ export function stepCombat(
       tracer.ttl = 0;
       continue;
     }
-    if (distancePointToSegment(flight.position, tracer.previousPosition, tracer.position) <= DRONE_HIT_RADIUS) {
+    const hitTarget = targets.find((target) =>
+      distancePointToSegment(target.flight.position, tracer.previousPosition, tracer.position) <= DRONE_HIT_RADIUS,
+    );
+    if (hitTarget) {
       tracer.ttl = 0;
-      applyDamage(state, 0.65, "tracer", events);
+      applyDamage(hitTarget, 0.65, "tracer", events);
       continue;
     }
     if (tracer.position.z <= surfaceAt(tracer.position.x, tracer.position.y) + 0.35) tracer.ttl = 0;
@@ -159,17 +197,22 @@ export function stepCombat(
 
   for (const missile of state.missiles) {
     if (!missile.active) continue;
-    stepMissile(missile, flight, dt);
+    const target = targets.find((candidate) => candidate.id === (missile.targetId ?? "solo"));
+    if (!target) {
+      missile.active = false;
+      continue;
+    }
+    stepMissile(missile, target.flight, dt);
     if (segmentBlocked(missile.previousPosition, missile.position)) {
       missile.active = false;
       events.push({ type: "missile-exploded", position: { ...missile.position }, hit: false });
       continue;
     }
-    const hitDistance = distancePointToSegment(flight.position, missile.previousPosition, missile.position);
+    const hitDistance = distancePointToSegment(target.flight.position, missile.previousPosition, missile.position);
     if (hitDistance <= 8.5) {
       missile.active = false;
       events.push({ type: "missile-exploded", position: { ...missile.position }, hit: true });
-      applyDamage(state, clamp(38 - hitDistance * 1.25, 24, 38), "missile", events);
+      applyDamage(target, clamp(38 - hitDistance * 1.25, 24, 38), "missile", events);
       continue;
     }
     const ground = surfaceAt(missile.position.x, missile.position.y);
@@ -180,8 +223,33 @@ export function stepCombat(
   }
   state.missiles = state.missiles.filter((missile) => missile.active);
 
-  resolveBarrelDetonations(state, detonationQueue, flight.position, events);
-  return { events, destroyed: state.integrity <= 0 };
+  resolveBarrelDetonations(state, detonationQueue, targets, events);
+  return { events, destroyedIds: targets.filter((target) => target.integrity <= 0).map((target) => target.id) };
+}
+
+export function fireAirDefense(
+  state: CombatState,
+  defenseId: string,
+  target: CombatTarget,
+  weapon: "tracer" | "missile",
+): CombatEvent[] {
+  const defense = state.airDefenses.find((candidate) => candidate.id === defenseId);
+  if (!defense?.alive) throw new Error("Позиция ПВО недоступна");
+  const range = distance2d(defense.position, target.flight.position);
+  if (target.flight.position.z - defense.position.z < 25 || range > (weapon === "missile" ? MISSILE_RANGE : TRACER_RANGE)) {
+    throw new Error("Цель вне зоны поражения");
+  }
+  const events: CombatEvent[] = [];
+  if (weapon === "missile") {
+    if (defense.missileCooldown > 0) throw new Error("Ракета перезаряжается");
+    launchMissile(state, defense, target, events);
+    defense.missileCooldown = 11.5;
+  } else {
+    if (defense.tracerCooldown > 0) throw new Error("Пушка перезаряжается");
+    fireTracer(state, defense, target, events);
+    defense.tracerCooldown = 0.17;
+  }
+  return events;
 }
 
 export function combatThreat(state: CombatState, flightPosition: Vec3): "clear" | "tracking" | "missile" {
@@ -238,17 +306,18 @@ export function resetCombatForRespawn(state: CombatState): void {
 function launchMissile(
   state: CombatState,
   defense: AirDefenseState,
-  flight: FlightState,
+  target: CombatTarget,
   events: CombatEvent[],
 ): void {
   const position = raise(defense.position, 4.8);
   const initialDirection = normalize(add(
-    normalize(subtract(flight.position, position)),
+    normalize(subtract(target.flight.position, position)),
     { x: 0, y: 0, z: 0.75 },
   ));
   state.missiles.push({
     id: `missile-${state.nextMissileId++}`,
     sourceId: defense.id,
+    targetId: target.id,
     position: { ...position },
     previousPosition: { ...position },
     velocity: scale(initialDirection, 92),
@@ -277,12 +346,12 @@ function stepMissile(missile: HomingMissileState, flight: FlightState, dt: numbe
 function fireTracer(
   state: CombatState,
   defense: AirDefenseState,
-  flight: FlightState,
+  target: CombatTarget,
   events: CombatEvent[],
 ): void {
   const start = raise(defense.position, 4.2);
-  const range = distance3d(start, flight.position);
-  const predicted = add(flight.position, scale(flight.velocity, range / 930));
+  const range = distance3d(start, target.flight.position);
+  const predicted = add(target.flight.position, scale(target.flight.velocity, range / 930));
   const shotIndex = defense.shotsFired++;
   const noiseA = deterministicNoise(shotIndex * 2 + 1, defense.position.x);
   const noiseB = deterministicNoise(shotIndex * 2 + 2, defense.position.y);
@@ -310,7 +379,7 @@ function fireTracer(
 function resolveBarrelDetonations(
   state: CombatState,
   initial: ExplosiveBarrelState[],
-  dronePosition: Vec3,
+  targets: CombatTarget[],
   events: CombatEvent[],
 ): void {
   const queue = [...new Set(initial)];
@@ -319,9 +388,11 @@ function resolveBarrelDetonations(
     if (!barrel || barrel.exploded) continue;
     barrel.exploded = true;
     events.push({ type: "barrel-exploded", position: { ...barrel.position }, barrelId: barrel.id });
-    const distance = distance3d(barrel.position, dronePosition);
-    if (distance < BARREL_BLAST_RADIUS) {
-      applyDamage(state, (1 - distance / BARREL_BLAST_RADIUS) * 88, "barrel", events);
+    for (const target of targets) {
+      const distance = distance3d(barrel.position, target.flight.position);
+      if (distance < BARREL_BLAST_RADIUS) {
+        applyDamage(target, (1 - distance / BARREL_BLAST_RADIUS) * 88, "barrel", events);
+      }
     }
     for (const neighbour of state.barrels) {
       if (!neighbour.exploded && distance3d(barrel.position, neighbour.position) <= 18) queue.push(neighbour);
@@ -330,15 +401,28 @@ function resolveBarrelDetonations(
 }
 
 function applyDamage(
-  state: CombatState,
+  target: CombatTarget,
   amount: number,
   source: "missile" | "tracer" | "barrel",
   events: CombatEvent[],
 ): void {
-  const actual = Math.min(state.integrity, Math.max(0, amount));
+  const actual = Math.min(target.integrity, Math.max(0, amount));
   if (actual <= 0) return;
-  state.integrity = Math.max(0, state.integrity - actual);
-  events.push({ type: "drone-damaged", amount: actual, source });
+  target.integrity = Math.max(0, target.integrity - actual);
+  events.push({ type: "drone-damaged", amount: actual, source, targetId: target.id });
+}
+
+function nearestEngageableTarget(defense: AirDefenseState, targets: CombatTarget[]): CombatTarget | null {
+  let nearest: CombatTarget | null = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const target of targets) {
+    const altitude = target.flight.position.z - defense.position.z;
+    const distance = distance2d(defense.position, target.flight.position);
+    if (altitude < 25 || distance > MISSILE_RANGE || distance >= nearestDistance) continue;
+    nearest = target;
+    nearestDistance = distance;
+  }
+  return nearest;
 }
 
 function findGroundPlacement(

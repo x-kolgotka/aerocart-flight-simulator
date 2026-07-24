@@ -4,10 +4,11 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k -n WEB,MAP -c cyan,green \"npm:dev:web\" \"npm:dev:compiler\"",
-    "dev:web": "vite --host 127.0.0.1",
-    "dev:compiler": "UV_CACHE_DIR=server/.uv-cache uv run --project server uvicorn aerocart_compiler.app:app --app-dir server --host 127.0.0.1 --port 8000",
-    "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
+    "dev": "concurrently -k -n WEB,MAP,GAME -c cyan,green,magenta \"npm:dev:web\" \"npm:dev:compiler\" \"npm:dev:game\"",
+    "dev:web": "vite --host 0.0.0.0",
+    "dev:compiler": "UV_CACHE_DIR=server/.uv-cache uv run --project server uvicorn aerocart_compiler.app:app --app-dir server --host 0.0.0.0 --port 8000",
+    "dev:game": "tsx server/game-server.ts",
+    "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.server.json && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
     "test:compiler": "UV_CACHE_DIR=server/.uv-cache uv run --project server --directory server pytest",
@@ -19,12 +20,15 @@
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.19.3",
     "cesium": "^1.132.0",
-    "three": "^0.185.1"
+    "three": "^0.185.1",
+    "ws": "^8.21.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/three": "^0.185.1",
+    "@types/ws": "^8.18.1",
     "concurrently": "^10.0.3",
+    "tsx": "^4.23.1",
     "typescript": "~5.8.3",
     "vite": "^7.0.0",
     "vite-plugin-static-copy": "^3.1.1",

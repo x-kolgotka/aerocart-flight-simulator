@@ -9,12 +9,12 @@ interface GeometryBuffers {
 }
 
 const FACADE_COLORS = [
-  0xb9bfbd, 0xa6adab, 0xc5c8c5, 0x929997, 0xb1b5b2, 0x858d8b,
-  0xc8cbc8, 0x9ea5a3, 0xb6bab7, 0x8c9391, 0xc0c3c0, 0xa2a8a6,
+  0xb7b5ae, 0xa8aaa6, 0xc3c0b7, 0x959994, 0xb4afa5, 0x8b918e,
+  0xc9c7c0, 0xa4a19a, 0xb7b9b5, 0x97938c, 0xc0bbb2, 0xa5aaa7,
 ];
-const ROOF_COLORS = [0x4a4f4e, 0x575c5b, 0x626665, 0x3e4545, 0x6d706e, 0x515857, 0x737775, 0x464d50];
+const ROOF_COLORS = [0x4a4f4e, 0x575957, 0x67645f, 0x3f4545, 0x716a60, 0x555856, 0x77736c, 0x484c4e];
 let sharedBuildingMaterials: { walls: THREE.MeshStandardMaterial; roofs: THREE.MeshStandardMaterial } | null = null;
-let sharedSilhouetteMaterial: THREE.MeshLambertMaterial | null = null;
+let sharedSilhouetteMaterials: { walls: THREE.MeshLambertMaterial; roofs: THREE.MeshLambertMaterial } | null = null;
 
 export function createProceduralBuildings(
   buildings: GeneratedBuilding[],
@@ -26,8 +26,9 @@ export function createProceduralBuildings(
   const lod = new THREE.LOD();
   lod.name = "Chunked OSM + Overture building LOD";
   lod.position.set(origin[0], 0, -origin[1]);
-  lod.addLevel(createDetailedBuildings(renderBuildings, sampleSurface, anisotropy, origin), 0, 0.12);
-  lod.addLevel(createBuildingSilhouettes(renderBuildings, sampleSurface, origin), 2200, 0.12);
+  const detailed = createDetailedBuildings(renderBuildings, sampleSurface, anisotropy, origin);
+  lod.addLevel(detailed, 0, 0.12);
+  lod.addLevel(createBuildingSilhouettes(detailed, anisotropy), 1400, 0.12);
   lod.addLevel(new THREE.Group(), 6200, 0.08);
   return lod;
 }
@@ -50,7 +51,7 @@ function createDetailedBuildings(
     const wallBottom = ground + building.minHeight;
     const facadeColor = facadeColorFor(building);
     const roofColor = roofColorFor(building);
-    const facadeStyle = Math.floor(hashString(building.id) * 12);
+    const facadeStyle = facadeStyleFor(building);
     const roofStyle = Math.floor(hashString(`${building.id}:roof`) * 8);
 
     for (const polygon of building.polygons) {
@@ -84,7 +85,7 @@ function createDetailedBuildings(
 function buildingMaterials(anisotropy: number): { walls: THREE.MeshStandardMaterial; roofs: THREE.MeshStandardMaterial } {
   if (sharedBuildingMaterials) return sharedBuildingMaterials;
   const walls = new THREE.MeshStandardMaterial({
-    map: createFacadeAtlas(anisotropy), vertexColors: true, roughness: 0.72, metalness: 0.025, side: THREE.DoubleSide,
+    map: createFacadeAtlas(anisotropy), vertexColors: true, roughness: 0.68, metalness: 0.018, side: THREE.DoubleSide,
   });
   const roofs = new THREE.MeshStandardMaterial({
     map: createRoofAtlas(anisotropy), vertexColors: true, roughness: 0.84, metalness: 0.035, side: THREE.DoubleSide,
@@ -98,6 +99,11 @@ function buildingMaterials(anisotropy: number): { walls: THREE.MeshStandardMater
 }
 
 export function disposeProceduralBuildingResources(): void {
+  if (sharedSilhouetteMaterials) {
+    sharedSilhouetteMaterials.walls.dispose();
+    sharedSilhouetteMaterials.roofs.dispose();
+    sharedSilhouetteMaterials = null;
+  }
   if (sharedBuildingMaterials) {
     sharedBuildingMaterials.walls.map?.dispose();
     sharedBuildingMaterials.roofs.map?.dispose();
@@ -105,69 +111,55 @@ export function disposeProceduralBuildingResources(): void {
     sharedBuildingMaterials.roofs.dispose();
     sharedBuildingMaterials = null;
   }
-  sharedSilhouetteMaterial?.dispose();
-  sharedSilhouetteMaterial = null;
 }
 
 function createBuildingSilhouettes(
-  buildings: GeneratedBuilding[],
-  sampleSurface: (x: number, y: number) => number,
-  origin: [number, number],
+  detailed: THREE.Group,
+  anisotropy: number,
 ): THREE.Group {
   const group = new THREE.Group();
-  const buffers = emptyBuffers();
-  for (const building of buildings) {
-    const ground = sampleSurface(building.x, building.y) + building.minHeight + 0.14;
-    const top = ground + Math.max(2.4, building.height - building.minHeight);
-    const color = facadeColorFor(building).lerp(new THREE.Color(0xa3a49e), 0.28);
-    for (const polygon of building.polygons) {
-      for (const ring of [polygon.outer, ...polygon.holes]) {
-        pushWallRing(buffers, ring, ground, top, color, 0, origin);
-      }
-      pushFlatRoof(buffers, polygon, top, color, origin);
-    }
+  const materials = silhouetteMaterials(anisotropy);
+  const detailedWalls = detailed.getObjectByName("Batched exact facades");
+  if (detailedWalls instanceof THREE.Mesh) {
+    const mesh = new THREE.Mesh(detailedWalls.geometry, materials.walls);
+    mesh.receiveShadow = false;
+    mesh.name = "Medium shared-geometry textured facades";
+    group.add(mesh);
   }
-  const geometry = geometryFromBuffers(buffers, "surfaceStyle");
-  if (!geometry) return group;
-  sharedSilhouetteMaterial ??= new THREE.MeshLambertMaterial({
-    color: 0xffffff,
+  const detailedRoofs = detailed.getObjectByName("Batched shaped roofs");
+  if (detailedRoofs instanceof THREE.Mesh) {
+    const mesh = new THREE.Mesh(detailedRoofs.geometry, materials.roofs);
+    mesh.receiveShadow = false;
+    mesh.name = "Medium shared-geometry shaped roofs";
+    group.add(mesh);
+  }
+  return group;
+}
+
+function silhouetteMaterials(anisotropy: number): {
+  walls: THREE.MeshLambertMaterial;
+  roofs: THREE.MeshLambertMaterial;
+} {
+  if (sharedSilhouetteMaterials) return sharedSilhouetteMaterials;
+  const detailed = buildingMaterials(anisotropy);
+  const walls = new THREE.MeshLambertMaterial({
+    map: detailed.walls.map,
+    color: 0xc2c6c2,
     vertexColors: true,
     fog: true,
     side: THREE.DoubleSide,
   });
-  sharedSilhouetteMaterial.userData.aerocartShared = true;
-  const mesh = new THREE.Mesh(geometry, sharedSilhouetteMaterial);
-  mesh.receiveShadow = false;
-  mesh.name = "Medium exact-footprint buildings";
-  group.add(mesh);
-  return group;
-}
-
-function pushFlatRoof(
-  buffers: GeometryBuffers,
-  polygon: GeneratedPolygon,
-  top: number,
-  color: THREE.Color,
-  origin: [number, number],
-): void {
-  const contours = [polygon.outer, ...polygon.holes];
-  const vectors = contours.map((ring) => ring.map(([x, y]) => new THREE.Vector2(x, y)));
-  const triangles = THREE.ShapeUtils.triangulateShape(vectors[0], vectors.slice(1));
-  const flattened = contours.flat();
-  for (const [aIndex, bIndex, cIndex] of triangles) {
-    const a = flattened[aIndex];
-    const b = flattened[bIndex];
-    const c = flattened[cIndex];
-    pushTriangle(
-      buffers,
-      point(a, top, origin),
-      point(c, top, origin),
-      point(b, top, origin),
-      color,
-      [0, 0, 1, 0, 0, 1],
-      0,
-    );
-  }
+  const roofs = new THREE.MeshLambertMaterial({
+    color: 0xb0b1ad,
+    vertexColors: true,
+    fog: true,
+    side: THREE.DoubleSide,
+  });
+  walls.userData.aerocartShared = true;
+  roofs.userData.aerocartShared = true;
+  patchAtlasMaterial(walls, "surfaceStyle", 4, 4);
+  sharedSilhouetteMaterials = { walls, roofs };
+  return sharedSilhouetteMaterials;
 }
 
 function pushWallRing(
@@ -190,8 +182,29 @@ function pushWallRing(
     const topB = point(b, top, origin);
     const u = edgeLength / 6.4;
     const v = Math.max(1, (top - bottom) / 3.15);
-    pushTriangle(buffers, bottomA, bottomB, topB, color, [0, 0, u, 0, u, v], style);
-    pushTriangle(buffers, bottomA, topB, topA, color, [0, 0, u, v, 0, v], style);
+    const edgeX = (b[0] - a[0]) / edgeLength;
+    const edgeY = (b[1] - a[1]) / edgeLength;
+    const directionalShade = 0.76 + Math.abs(-edgeY * 0.52 + edgeX * 0.85) * 0.24;
+    const bottomColor = color.clone().multiplyScalar(directionalShade * 0.82);
+    const topColor = color.clone().multiplyScalar(directionalShade * 1.04);
+    pushTriangle(
+      buffers,
+      bottomA,
+      bottomB,
+      topB,
+      [bottomColor, bottomColor, topColor],
+      [0, 0, u, 0, u, v],
+      style,
+    );
+    pushTriangle(
+      buffers,
+      bottomA,
+      topB,
+      topA,
+      [bottomColor, topColor, topColor],
+      [0, 0, u, v, 0, v],
+      style,
+    );
   }
 }
 
@@ -295,19 +308,25 @@ function pushTriangle(
   a: [number, number, number],
   b: [number, number, number],
   c: [number, number, number],
-  color: THREE.Color,
+  color: THREE.Color | [THREE.Color, THREE.Color, THREE.Color],
   uvs: [number, number, number, number, number, number],
   style: number,
 ): void {
   buffers.positions.push(...a, ...b, ...c);
-  for (let index = 0; index < 3; index += 1) {
-    buffers.colors.push(color.r, color.g, color.b);
+  const colors = Array.isArray(color) ? color : [color, color, color];
+  for (const vertexColor of colors) {
+    buffers.colors.push(vertexColor.r, vertexColor.g, vertexColor.b);
     buffers.styles.push(style);
   }
   buffers.uvs.push(...uvs);
 }
 
-function patchAtlasMaterial(material: THREE.MeshStandardMaterial, attribute: string, columns: number, rows: number): void {
+function patchAtlasMaterial(
+  material: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial,
+  attribute: string,
+  columns: number,
+  rows: number,
+): void {
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace("#include <common>", `#include <common>\nattribute float ${attribute};\nvarying float vSurfaceStyle;`)
@@ -327,18 +346,22 @@ function patchAtlasMaterial(material: THREE.MeshStandardMaterial, attribute: str
 
 function createFacadeAtlas(anisotropy: number): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 1024;
+  canvas.width = canvas.height = 2048;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Canvas 2D is unavailable for facade atlas");
-  context.scale(0.5, 0.5);
   for (let style = 0; style < 16; style += 1) {
     const x = (style % 4) * 512;
     const y = Math.floor(style / 4) * 512;
-    context.fillStyle = ["#d4d7d4", "#bec3c1", "#aeb4b2", "#c7cac7"][style % 4];
+    const basePalette = style < 4
+      ? ["#d4cbbb", "#bbc1b9", "#c8b8ab", "#c4c7c1"]
+      : style < 8
+        ? ["#b7b3aa", "#cbc6bb", "#9e9c98", "#bdb1a7"]
+        : ["#a8aeac", "#b6b7b1", "#999e9c", "#b8b3aa"];
+    context.fillStyle = basePalette[style % 4];
     context.fillRect(x, y, 512, 512);
     if (style % 3 === 1) {
-      context.strokeStyle = "rgba(54,61,60,.23)";
-      context.lineWidth = 3;
+      context.strokeStyle = style % 2 === 0 ? "rgba(68,60,54,.28)" : "rgba(98,65,54,.3)";
+      context.lineWidth = 2;
       for (let row = 18; row < 512; row += 28) {
         context.beginPath();
         context.moveTo(x, y + row);
@@ -353,18 +376,102 @@ function createFacadeAtlas(anisotropy: number): THREE.CanvasTexture {
         }
       }
     }
+    if (style % 5 === 2) {
+      context.strokeStyle = "rgba(65,70,69,.18)";
+      context.lineWidth = 4;
+      for (let seam = 0; seam < 512; seam += 84) {
+        context.beginPath();
+        context.moveTo(x + seam, y);
+        context.lineTo(x + seam, y + 512);
+        context.stroke();
+      }
+    }
     const columns = 2 + (style % 3);
     const margin = 42 + (style % 2) * 18;
     const gap = 24;
     const windowWidth = (512 - margin * 2 - gap * (columns - 1)) / columns;
+    const windowTop = style < 4 ? 152 : style < 8 ? 124 : 100;
+    const windowHeight = style < 4 ? 168 : style < 8 ? 214 : 280;
     for (let column = 0; column < columns; column += 1) {
       const wx = x + margin + column * (windowWidth + gap);
       context.fillStyle = style % 4 === 3 ? "#354044" : "#293539";
-      context.fillRect(wx, y + 100, windowWidth, 280);
-      context.fillStyle = "rgba(165,205,211,.38)";
-      context.fillRect(wx + 12, y + 112, windowWidth - 24, 22);
+      context.fillRect(wx, y + windowTop, windowWidth, windowHeight);
+      context.fillStyle = style % 5 === 0 ? "rgba(218,179,117,.34)" : "rgba(163,201,210,.4)";
+      context.fillRect(wx + 10, y + windowTop + 12, windowWidth - 20, 25);
       context.fillStyle = "rgba(13,24,28,.65)";
-      context.fillRect(wx + windowWidth / 2 - 5, y + 100, 10, 280);
+      if (style % 2 === 0) {
+        context.fillRect(wx + windowWidth / 2 - 4, y + windowTop, 8, windowHeight);
+      }
+      context.fillStyle = "rgba(225,225,214,.38)";
+      context.fillRect(wx - 5, y + windowTop + windowHeight + 5, windowWidth + 10, 8);
+    }
+    if (style >= 4 && style < 8) {
+      // Residential blocks: continuous balcony slabs and darker recessed bands.
+      for (const balconyY of [142, 236, 330, 424]) {
+        context.fillStyle = "rgba(38,43,42,.34)";
+        context.fillRect(x + 18, y + balconyY - 10, 476, 18);
+        context.fillStyle = "rgba(215,215,205,.58)";
+        context.fillRect(x + 10, y + balconyY + 8, 492, 11);
+        context.strokeStyle = "rgba(30,34,34,.55)";
+        context.lineWidth = 3;
+        context.strokeRect(x + 22, y + balconyY - 5, 468, 13);
+      }
+    } else if (style >= 8 && style < 12) {
+      // Office/hotel curtain walls: the façade reads differently even from the
+      // medium LOD because the grid occupies the full atlas tile.
+      context.fillStyle = ["#26383e", "#2d3d41", "#303b3e", "#24343a"][style - 8];
+      context.fillRect(x + 18, y + 48, 476, 382);
+      context.strokeStyle = "rgba(190,207,207,.42)";
+      context.lineWidth = 4;
+      for (let gridX = 34; gridX < 500; gridX += 54 + (style % 2) * 12) {
+        context.beginPath();
+        context.moveTo(x + gridX, y + 48);
+        context.lineTo(x + gridX, y + 430);
+        context.stroke();
+      }
+      for (let gridY = 78; gridY < 430; gridY += 48) {
+        context.beginPath();
+        context.moveTo(x + 18, y + gridY);
+        context.lineTo(x + 494, y + gridY);
+        context.stroke();
+      }
+      context.fillStyle = "rgba(168,208,214,.18)";
+      context.fillRect(x + 30, y + 62, 24, 350);
+    } else if (style >= 12) {
+      // Warehouses and industrial sheds: broad metal/concrete panels with
+      // clerestory windows and loading doors instead of apartment windows.
+      context.fillStyle = ["#9a9c97", "#858b89", "#a5a39c", "#777e7c"][style - 12];
+      context.fillRect(x, y + 32, 512, 414);
+      context.strokeStyle = "rgba(47,53,52,.28)";
+      context.lineWidth = 4;
+      for (let panelX = 0; panelX <= 512; panelX += 64 + (style % 2) * 16) {
+        context.beginPath();
+        context.moveTo(x + panelX, y + 32);
+        context.lineTo(x + panelX, y + 446);
+        context.stroke();
+      }
+      for (let bay = 0; bay < 3; bay += 1) {
+        const bayX = x + 34 + bay * 164;
+        context.fillStyle = "#303837";
+        context.fillRect(bayX, y + 244, 118, 174);
+        context.fillStyle = "rgba(184,203,202,.3)";
+        context.fillRect(bayX + 10, y + 76, 108, 44);
+      }
+    }
+    if (style % 4 === 2) {
+      context.fillStyle = "rgba(54,57,55,.3)";
+      context.fillRect(x, y + 78, 512, 14);
+      context.fillRect(x, y + 397, 512, 12);
+    }
+    let state = (style + 1) * 0x9e3779b9;
+    for (let grain = 0; grain < 900; grain += 1) {
+      state = Math.imul(state ^ (state >>> 15), 2246822519);
+      const gx = x + ((state >>> 0) % 512);
+      state = Math.imul(state ^ (state >>> 13), 3266489917);
+      const gy = y + ((state >>> 0) % 512);
+      const shade = 56 + ((state >>> 24) % 80);
+      context.fillStyle = `rgba(${shade},${shade},${shade - 2},.035)`;
+      context.fillRect(gx, gy, 2, 2);
     }
     context.fillStyle = "rgba(52,58,57,.28)";
     context.fillRect(x, y + 446, 512, 66);
@@ -376,10 +483,9 @@ function createFacadeAtlas(anisotropy: number): THREE.CanvasTexture {
 
 function createRoofAtlas(anisotropy: number): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 1024;
+  canvas.width = canvas.height = 2048;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Canvas 2D is unavailable for roof atlas");
-  context.scale(0.5, 0.5);
   for (let style = 0; style < 8; style += 1) {
     const x = (style % 4) * 512;
     const y = Math.floor(style / 4) * 1024;
@@ -403,7 +509,7 @@ function configureAtlas(canvas: HTMLCanvasElement, anisotropy: number): THREE.Ca
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.ClampToEdgeWrapping;
   texture.wrapT = THREE.ClampToEdgeWrapping;
-  texture.anisotropy = Math.min(8, anisotropy);
+  texture.anisotropy = Math.min(16, anisotropy);
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = true;
@@ -441,16 +547,56 @@ function roofAngle(building: GeneratedBuilding): number {
 }
 
 function facadeColorFor(building: GeneratedBuilding): THREE.Color {
+  const supplied = parseSourceColor(building.facadeColor);
+  if (supplied) return supplied;
   const kind = building.kind ?? "yes";
   let palette = FACADE_COLORS;
-  if (/industrial|warehouse|hangar|commercial|retail/.test(kind)) palette = [0x858d8b, 0x989e9c, 0x777f7d, 0xa5aaa7];
-  if (/church|cathedral|chapel|mosque|temple/.test(kind)) palette = [0xb7bbb7, 0x9b9f9c, 0xc3c6c2];
-  if (/apartments|office|hotel/.test(kind)) palette = [0xa5aaa7, 0xb4b8b4, 0x8e9593, 0xb7bab6];
+  if (/industrial|warehouse|hangar|commercial|retail/.test(kind)) palette = [0x858b89, 0x999b96, 0x737a78, 0xa7a59e];
+  if (/church|cathedral|chapel|mosque|temple/.test(kind)) palette = [0xb9b6ae, 0xa39d93, 0xc6c1b7];
+  if (/apartments|office|hotel/.test(kind)) palette = [0xa4a6a2, 0xb5b2aa, 0x909492, 0xb9b5ad];
+  if (/house|residential|detached|terrace/.test(kind)) palette = [0xbcb6aa, 0xa9aaa5, 0xc4c0b7, 0xa89183, 0xb09e92];
   return new THREE.Color(palette[Math.floor(hashString(building.id) * palette.length) % palette.length]);
 }
 
 function roofColorFor(building: GeneratedBuilding): THREE.Color {
+  const supplied = parseSourceColor(building.roofColor);
+  if (supplied) return supplied;
   return new THREE.Color(ROOF_COLORS[Math.floor(hashString(`${building.id}:roof`) * ROOF_COLORS.length) % ROOF_COLORS.length]);
+}
+
+function facadeStyleFor(building: GeneratedBuilding): number {
+  const hash = Math.floor(hashString(`${building.id}:facade`) * 4) % 4;
+  const kind = (building.kind ?? "").toLowerCase();
+  if (/industrial|warehouse|hangar|factory|shed/.test(kind)) return 12 + hash;
+  if (/office|commercial|retail|hotel/.test(kind)) return 8 + hash;
+  if (/apartments|residential|dormitory/.test(kind)) return 4 + hash;
+  if (building.height >= 28 || (building.levels ?? 0) >= 8) return 4 + hash;
+  if (
+    building.height <= 16
+    && Math.max(building.width, building.depth) / Math.max(1, Math.min(building.width, building.depth)) >= 2.8
+  ) return 12 + hash;
+  return hash;
+}
+
+function parseSourceColor(value: string | undefined): THREE.Color | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  const named: Record<string, string> = {
+    grey: "#8c8c88",
+    gray: "#8c8c88",
+    white: "#d4d1c8",
+    beige: "#b8aa94",
+    brown: "#8d7463",
+    brick: "#9b7464",
+    red: "#9a6c61",
+  };
+  const style = named[normalized] ?? normalized;
+  if (!/^#[0-9a-f]{3,8}$/i.test(style) && !/^rgb/i.test(style)) return null;
+  try {
+    return new THREE.Color().setStyle(style);
+  } catch {
+    return null;
+  }
 }
 
 function isConvex(points: Array<[number, number]>): boolean {

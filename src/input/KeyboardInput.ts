@@ -26,7 +26,8 @@ export class KeyboardInput {
 
   read(): InputActions {
     if (!this.enabled) return this.emptyActions();
-    const keyboardPitch = this.axis("KeyS", "KeyW") || this.axis("ArrowDown", "ArrowUp");
+    // Aircraft convention: W/↑ pushes the nose down, S/↓ pulls it up.
+    const keyboardPitch = this.axis("KeyW", "KeyS") || this.axis("ArrowUp", "ArrowDown");
     const keyboardTurn = this.axis("KeyA", "KeyD") || this.axis("ArrowLeft", "ArrowRight");
     const fineYaw = this.axis("KeyQ", "KeyE");
     if (!this.pointerSteering) {
@@ -36,8 +37,8 @@ export class KeyboardInput {
     const actions: InputActions = {
       controls: {
         pitch: clampAxis(keyboardPitch + this.pointerPitch),
-        roll: clampAxis(keyboardTurn * 0.82 + this.pointerTurn),
-        yaw: clampAxis(keyboardTurn * 0.62 + fineYaw * 0.72 + this.pointerTurn * 0.52),
+        roll: clampAxis(keyboardTurn * 0.96 + this.pointerTurn * 0.92),
+        yaw: clampAxis(keyboardTurn * 0.34 + fineYaw * 0.72 + this.pointerTurn * 0.28),
         throttle: this.axis("ControlLeft", "ShiftLeft") || this.axis("ControlRight", "ShiftRight"),
       },
       dropCargo: this.consume("Space"),
@@ -83,8 +84,9 @@ export class KeyboardInput {
 
   private readonly onPointerMove = (event: PointerEvent): void => {
     if (!this.pointerSteering) return;
-    this.pointerTurn = clampAxis(this.pointerTurn + event.movementX * 0.009);
-    this.pointerPitch = clampAxis(this.pointerPitch - event.movementY * 0.009);
+    this.pointerTurn = clampAxis(this.pointerTurn + event.movementX * 0.0075);
+    // Dragging down pulls the stick and raises the nose; dragging up dives.
+    this.pointerPitch = clampAxis(this.pointerPitch + event.movementY * 0.0075);
   };
 
   private readonly onPointerUp = (): void => {

@@ -31,7 +31,7 @@ describe("air-defense combat simulation", () => {
       { x: 0, y: 0, z: 0 },
       flatSurface,
     );
-    state.time = 8;
+    state.time = 13;
     state.airDefenses[0].position = { x: 0, y: 0, z: 0 };
     state.airDefenses[0].missileCooldown = 0;
     state.airDefenses.slice(1).forEach((defense) => { defense.alive = false; });
@@ -42,6 +42,26 @@ describe("air-defense combat simulation", () => {
     expect(result.events.some((event) => event.type === "missile-launched")).toBe(true);
     expect(state.missiles).toHaveLength(1);
     expect(state.missiles[0].velocity.z).toBeGreaterThan(0);
+  });
+
+  it("keeps the opening approach free from air-defense fire", () => {
+    const state = createCombatState(
+      { x: 0, y: -5_000, z: 450 },
+      { x: 0, y: 0, z: 0 },
+      flatSurface,
+    );
+    state.time = 10;
+    state.airDefenses[0].position = { x: 0, y: 0, z: 0 };
+    state.airDefenses[0].missileCooldown = 0;
+    state.airDefenses[0].tracerCooldown = 0;
+    state.airDefenses.slice(1).forEach((defense) => { defense.alive = false; });
+    const flight = makeFlight({ x: 0, y: 1_200, z: 240 });
+
+    const result = stepCombat(state, flight, null, 1 / 60, flatSurface);
+
+    expect(result.events).toHaveLength(0);
+    expect(state.missiles).toHaveLength(0);
+    expect(state.tracers).toHaveLength(0);
   });
 
   it("turns an active missile toward a moving target", () => {
@@ -78,7 +98,7 @@ describe("air-defense combat simulation", () => {
       { x: 0, y: 0, z: 0 },
       flatSurface,
     );
-    state.time = 8;
+    state.time = 13;
     state.airDefenses[0].position = { x: 0, y: 0, z: 0 };
     state.airDefenses[0].missileCooldown = 99;
     state.airDefenses[0].tracerCooldown = 0;
@@ -96,6 +116,52 @@ describe("air-defense combat simulation", () => {
       state.tracers[0].velocity.z,
     )).toBeCloseTo(930, 4);
     expect(state.tracers[0].position.z).toBeGreaterThan(state.airDefenses[0].position.z + 4);
+  });
+
+  it("stops a tracer at a building before it can damage the aircraft", () => {
+    const state = createCombatState(
+      { x: 0, y: -5_000, z: 450 },
+      { x: 0, y: 0, z: 0 },
+      flatSurface,
+    );
+    state.airDefenses.forEach((defense) => { defense.alive = false; });
+    state.tracers.push({
+      id: "blocked-tracer",
+      position: { x: 0, y: 0, z: 100 },
+      previousPosition: { x: 0, y: 0, z: 100 },
+      velocity: { x: 930, y: 0, z: 0 },
+      ttl: 1,
+    });
+    const flight = makeFlight({ x: 14, y: 0, z: 100 });
+
+    stepCombat(state, flight, null, 1 / 60, flatSurface, () => true);
+
+    expect(state.tracers).toHaveLength(0);
+    expect(state.integrity).toBe(state.maxIntegrity);
+  });
+
+  it("detonates a missile against a building instead of passing through it", () => {
+    const state = createCombatState(
+      { x: 0, y: -5_000, z: 450 },
+      { x: 0, y: 0, z: 0 },
+      flatSurface,
+    );
+    state.airDefenses.forEach((defense) => { defense.alive = false; });
+    state.missiles.push({
+      id: "blocked-missile",
+      sourceId: "sam-test",
+      position: { x: 0, y: 0, z: 100 },
+      previousPosition: { x: 0, y: 0, z: 100 },
+      velocity: { x: 100, y: 0, z: 0 },
+      age: 1,
+      active: true,
+    });
+    const flight = makeFlight({ x: 1_000, y: 0, z: 100 });
+
+    const result = stepCombat(state, flight, null, 1 / 60, flatSurface, () => true);
+
+    expect(state.missiles).toHaveLength(0);
+    expect(result.events).toContainEqual(expect.objectContaining({ type: "missile-exploded", hit: false }));
   });
 
   it("detonates a canister group when the drone rams it and applies a chain reaction", () => {
@@ -176,6 +242,7 @@ function makeFlight(position: Vec3, velocity: Vec3 = { x: 0, y: 70, z: 0 }): Fli
     position: { ...position },
     previousPosition: { ...position },
     velocity: { ...velocity },
+    referenceSpeed: Math.hypot(velocity.x, velocity.y, velocity.z),
     pitch: 0,
     roll: 0,
     yaw: 0,

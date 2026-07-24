@@ -22,6 +22,7 @@ export function createInitialFlightState(spawn: Vec3, target?: Vec3, cruiseSpeed
     position: { ...spawn },
     previousPosition: { ...spawn },
     velocity: { x: Math.sin(yaw) * cruiseSpeed, y: Math.cos(yaw) * cruiseSpeed, z: 0 },
+    referenceSpeed: cruiseSpeed,
     pitch: 0.025,
     roll: 0,
     yaw,
@@ -39,26 +40,44 @@ export function stepFlight(state: FlightState, controls: ControlState, dt: numbe
   if (state.crashed) return state;
 
   const speed = Math.max(1, length(state.velocity));
-  const authority = 0.42 + smoothstep(25, 55, speed) * 0.58;
+  const referenceSpeed = Math.max(35, state.referenceSpeed);
+  const authority = 0.68 + smoothstep(referenceSpeed * 0.48, referenceSpeed * 0.9, speed) * 0.32;
   const bankTurnRate = (Math.sin(state.roll) * GRAVITY) / speed;
-  const desiredPitch = 0.035 + controls.pitch * 0.48;
-  const desiredRoll = controls.roll * 0.78;
+  const desiredPitch = 0.018 + controlCurve(controls.pitch) * 0.62;
+  const desiredRoll = controlCurve(controls.roll) * 0.94;
   const pitchError = desiredPitch - state.pitch;
   const rollError = wrapAngle(desiredRoll - state.roll);
 
-  state.pitchRate = expLerp(state.pitchRate, pitchError * 2.8 * authority, 6.4, dt);
-  state.rollRate = expLerp(state.rollRate, rollError * 3.2 * authority, 7.2, dt);
-  state.yawRate = expLerp(state.yawRate, controls.yaw * 0.58 * authority + bankTurnRate * 1.45, 5.3, dt);
-  state.pitch = clamp(state.pitch + state.pitchRate * dt, -0.82, 0.82);
+  const targetPitchRate = clamp(pitchError * 4.05 * authority, -1.55, 1.55);
+  const targetRollRate = clamp(rollError * 4.45 * authority, -1.9, 1.9);
+  state.pitchRate = expLerp(state.pitchRate, targetPitchRate, 6.4, dt);
+  state.rollRate = expLerp(state.rollRate, targetRollRate, 6.8, dt);
+  state.yawRate = expLerp(
+    state.yawRate,
+    clamp(controlCurve(controls.yaw) * 0.64 * authority + bankTurnRate * 1.62, -1.15, 1.15),
+    5.8,
+    dt,
+  );
+  state.pitch = clamp(state.pitch + state.pitchRate * dt, -0.72, 0.68);
   state.roll = clamp(wrapAngle(state.roll + state.rollRate * dt), -1.02, 1.02);
   state.yaw = wrapAngle(state.yaw + state.yawRate * dt);
-  state.throttle = clamp(state.throttle + controls.throttle * 0.26 * dt, 0, 1);
+  state.throttle = clamp(state.throttle + controls.throttle * 0.92 * dt, 0, 1);
 
   const basis = basisFromEuler(state.yaw, state.pitch, state.roll);
-  const stallFactor = smoothstep(28, 48, speed);
-  const thrust = 7 + state.throttle * 20;
-  const lift = Math.min(12.5, 0.0019 * speed * speed) * stallFactor;
-  const dragFactor = 0.0037 * speed;
+  const stallFactor = smoothstep(referenceSpeed * 0.56, referenceSpeed * 0.84, speed);
+  const maximumThrust = 32 + smoothstep(75, 115, referenceSpeed) * 18;
+  const targetSpeed = referenceSpeed * (0.82 + state.throttle * 0.26);
+  const dragCoefficient = maximumThrust / ((referenceSpeed * 1.08) ** 2);
+  const baseDragAcceleration = dragCoefficient * speed * speed;
+  const thrust = clamp(
+    baseDragAcceleration + (targetSpeed - speed) * 2.15,
+    0,
+    maximumThrust,
+  );
+  const liftCoefficient = 10.8 / (referenceSpeed * referenceSpeed);
+  const lift = Math.min(13.2, liftCoefficient * speed * speed) * stallFactor;
+  const dragFactor = dragCoefficient * speed;
+  const overspeedDrag = Math.max(0, speed - targetSpeed) * 1.35;
   const lateralSpeed = dot(state.velocity, basis.right);
   const verticalSpeedAlongBody = dot(state.velocity, basis.up);
 
@@ -66,8 +85,9 @@ export function stepFlight(state: FlightState, controls: ControlState, dt: numbe
   acceleration = add(acceleration, scale(basis.up, lift));
   acceleration = add(acceleration, { x: 0, y: 0, z: -GRAVITY });
   acceleration = add(acceleration, scale(state.velocity, -dragFactor));
-  acceleration = add(acceleration, scale(basis.right, -lateralSpeed * 1.35));
-  acceleration = add(acceleration, scale(basis.up, -verticalSpeedAlongBody * 0.055));
+  acceleration = add(acceleration, scale(state.velocity, -overspeedDrag / speed));
+  acceleration = add(acceleration, scale(basis.right, -lateralSpeed * 1.55));
+  acceleration = add(acceleration, scale(basis.up, -verticalSpeedAlongBody * 0.075));
 
   state.previousPosition = { ...state.position };
   state.velocity = add(state.velocity, scale(acceleration, dt));
@@ -82,4 +102,11 @@ export function stepFlight(state: FlightState, controls: ControlState, dt: numbe
 
 export function isOutOfBoundsFailure(state: FlightState): boolean {
   return state.outOfBoundsTime >= OUT_OF_BOUNDS_GRACE_SECONDS;
+}
+
+function controlCurve(value: number): number {
+  const clamped = clamp(value, -1, 1);
+  if (Math.abs(clamped) < 0.025) return 0;
+  const normalized = (Math.abs(clamped) - 0.025) / 0.975;
+  return Math.sign(clamped) * Math.pow(normalized, 1.12);
 }

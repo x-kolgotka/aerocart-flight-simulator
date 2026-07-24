@@ -20,8 +20,49 @@ interface ExplosionEffect {
     mesh: THREE.Sprite;
     velocity: THREE.Vector3;
   }>;
-  flames: THREE.Sprite[];
+  flames: Array<{
+    mesh: THREE.Sprite;
+    velocity: THREE.Vector3;
+    baseScale: number;
+    phase: number;
+  }>;
+  sparks: {
+    points: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+    velocities: THREE.Vector3[];
+  } | null;
   light: THREE.PointLight;
+}
+
+interface DebrisPiece {
+  position: THREE.Vector3;
+  velocity: THREE.Vector3;
+  rotation: THREE.Quaternion;
+  angularVelocity: THREE.Vector3;
+  scale: THREE.Vector3;
+  settled: boolean;
+}
+
+interface DebrisBatch {
+  mesh: THREE.InstancedMesh;
+  pieces: DebrisPiece[];
+}
+
+interface DebrisField {
+  root: THREE.Group;
+  batches: DebrisBatch[];
+  floorY: number;
+  age: number;
+  active: boolean;
+}
+
+interface BurningSite {
+  root: THREE.Group;
+  smoke: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  phases: Float32Array;
+  drift: Float32Array;
+  flames: THREE.Sprite[];
+  baseY: number;
+  age: number;
 }
 
 interface BarrelClusterMarker {
@@ -43,7 +84,12 @@ export class CombatRenderer {
   private readonly missileObjects = new Map<string, THREE.Group>();
   private tracerBatch: THREE.InstancedMesh | null = null;
   private readonly effects: ExplosionEffect[] = [];
+  private readonly debrisFields: DebrisField[] = [];
+  private readonly burningSites: BurningSite[] = [];
   private readonly renderedVelocity = new THREE.Vector3();
+  private readonly explosionTexture = loadFuelExplosionTexture();
+  private readonly smokeTexture = createSmokeTexture();
+  private readonly scorchTexture = createScorchTexture();
 
   constructor() {
     this.root.name = "Combat entities";
@@ -101,8 +147,8 @@ export class CombatRenderer {
     for (const marker of this.barrelMarkers) {
       marker.root.visible = marker === nearestMarker;
       const pulse = 1 + Math.sin(state.time * 3.6 + marker.phase) * 0.16;
-      marker.flare.scale.set(2.8 * pulse, 2.8 * pulse, 1);
-      marker.flare.material.opacity = 0.46 + Math.sin(state.time * 3.6 + marker.phase) * 0.14;
+      marker.flare.scale.set(1.65 * pulse, 1.65 * pulse, 1);
+      marker.flare.material.opacity = 0.17 + Math.sin(state.time * 3.6 + marker.phase) * 0.055;
     }
     for (const defense of state.airDefenses) {
       const object = this.defenseObjects.get(defense.id);
@@ -114,11 +160,21 @@ export class CombatRenderer {
     this.syncMissiles(state.missiles);
     this.syncTracers(state.tracers);
     for (const event of events) {
-      if (event.type === "barrel-exploded") this.spawnExplosion(event.position, 28, true);
-      if (event.type === "missile-exploded") this.spawnExplosion(event.position, event.hit ? 22 : 13, false);
+      if (event.type === "barrel-exploded") {
+        const barrelNumber = Number(event.barrelId.split("-").at(-1) ?? 1);
+        const clusterLead = (barrelNumber - 1) % 3 === 0;
+        this.spawnExplosion(event.position, clusterLead ? 24 : 6, clusterLead);
+        if (clusterLead) {
+          this.spawnDebris(event.position, true, event.position.z - 3.2);
+          this.spawnBurningSite(event.position);
+        }
+      }
+      if (event.type === "missile-exploded") this.spawnExplosion(event.position, event.hit ? 6 : 4.5, false);
       if (event.type === "missile-launched") this.spawnLaunchFlash(event.position);
     }
     this.updateEffects(dt);
+    this.updateDebris(dt);
+    this.updateBurningSites(dt);
   }
 
   clear(): void {
@@ -134,10 +190,13 @@ export class CombatRenderer {
     this.missileObjects.clear();
     this.tracerBatch = null;
     this.effects.length = 0;
+    this.debrisFields.length = 0;
+    this.burningSites.length = 0;
   }
 
-  spawnDroneExplosion(position: Vec3): void {
-    this.spawnExplosion(position, 20, true);
+  spawnDroneExplosion(position: Vec3, surfaceHeight: number): void {
+    this.spawnExplosion(position, 18, true);
+    this.spawnDebris(position, false, surfaceHeight);
   }
 
   private syncMissiles(missiles: HomingMissileState[]): void {
@@ -179,30 +238,34 @@ export class CombatRenderer {
 
   private spawnLaunchFlash(position: Vec3): void {
     this.limitEffects();
-    const material = new THREE.MeshBasicMaterial({
+    const root = new THREE.Group();
+    root.position.copy(pointToThree(position));
+    const flash = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: this.explosionTexture,
       color: 0xffe4a3,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.92,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(1.1, 10, 8), material);
-    mesh.position.copy(pointToThree(position));
-    const root = new THREE.Group();
-    root.add(mesh);
-    this.root.add(root);
+    }));
+    flash.scale.setScalar(1.6);
+    const shock = new THREE.Mesh(
+      new THREE.SphereGeometry(0.01),
+      new THREE.MeshBasicMaterial({ visible: false }),
+    );
     const light = new THREE.PointLight(0xffa63d, 12, 85, 2);
-    light.position.copy(mesh.position);
-    root.add(light);
+    root.add(flash, shock, light);
+    this.root.add(root);
     this.effects.push({
       root,
       age: 0,
       duration: 0.35,
       radius: 5,
-      fire: mesh,
-      shock: new THREE.Mesh(new THREE.SphereGeometry(0.01), new THREE.MeshBasicMaterial({ visible: false })),
+      fire: flash,
+      shock,
       smoke: [],
       flames: [],
+      sparks: null,
       light,
     });
   }
@@ -211,12 +274,11 @@ export class CombatRenderer {
     this.limitEffects();
     const root = new THREE.Group();
     root.position.copy(pointToThree(position));
-    const fireTexture = createExplosionTexture();
     const fire = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: fireTexture,
-      color: 0xffffff,
+      map: this.explosionTexture,
+      color: 0xffbd82,
       transparent: true,
-      opacity: 1,
+      opacity: 0.88,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }));
@@ -232,56 +294,86 @@ export class CombatRenderer {
         side: THREE.BackSide,
       }),
     );
-    const light = new THREE.PointLight(0xff6b1f, 38, radius * 5, 1.8);
+    const light = new THREE.PointLight(0xff741f, heavySmoke ? 30 : 16, radius * 3.2, 1.8);
     const smoke: ExplosionEffect["smoke"] = [];
     const flames: ExplosionEffect["flames"] = [];
-    const smokeCount = heavySmoke ? 12 : 6;
-    const smokeTexture = createSmokeTexture();
+    const smokeCount = heavySmoke ? 14 : 7;
     for (let index = 0; index < smokeCount; index += 1) {
       const angle = (index / smokeCount) * Math.PI * 2 + index * 1.91;
-      const outward = 2.5 + (index % 4) * 1.4;
+      const elevation = -0.3 + ((index * 7) % smokeCount) / smokeCount * 1.2;
+      const outward = 2.2 + (index % 4) * 1.25;
       const mesh = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: smokeTexture,
-        color: index % 3 === 0 ? 0x343331 : 0x575047,
+        map: this.smokeTexture,
+        color: index % 3 === 0 ? 0x272727 : index % 3 === 1 ? 0x46413c : 0x5a5046,
         transparent: true,
-        opacity: 0.58,
+        opacity: 0.64,
         depthWrite: false,
       }));
-      const smokeSize = 3.2 + (index % 3) * 1.1;
+      mesh.position.set(
+        Math.cos(angle) * outward * 0.45,
+        elevation * 2.4,
+        Math.sin(angle) * outward * 0.45,
+      );
+      const smokeSize = 3.6 + (index % 3) * 1.3;
       mesh.scale.set(smokeSize, smokeSize, 1);
       smoke.push({
         mesh,
         velocity: new THREE.Vector3(
-          Math.cos(angle) * outward,
-          5.5 + (index % 5) * 1.7,
-          Math.sin(angle) * outward,
+          Math.cos(angle) * outward * 0.75,
+          4.4 + (index % 5) * 1.25,
+          Math.sin(angle) * outward * 0.75,
         ),
       });
       root.add(mesh);
     }
-    if (heavySmoke) {
-      const flameTexture = createFlameTexture();
-      for (let index = 0; index < 6; index += 1) {
-        const angle = (index / 6) * Math.PI * 2 + 0.35;
+    const flameCount = heavySmoke ? 9 : 5;
+    for (let index = 0; index < flameCount; index += 1) {
+        const angle = (index / flameCount) * Math.PI * 2 + 0.35;
+        const elevation = -0.65 + ((index * 5) % flameCount) / Math.max(1, flameCount - 1) * 1.3;
+        const baseScale = radius * (0.22 + (index % 3) * 0.035);
         const flame = new THREE.Sprite(new THREE.SpriteMaterial({
-          map: flameTexture,
-          color: index % 2 === 0 ? 0xff6a16 : 0xffb02e,
+          map: this.explosionTexture,
+          color: index % 3 === 0 ? 0xff8b36 : index % 3 === 1 ? 0xffc066 : 0xff6a20,
           transparent: true,
-          opacity: 0.82,
+          opacity: 0.72,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         }));
-        const offset = 1.4 + (index % 3) * 1.1;
-        flame.position.set(Math.cos(angle) * offset, 2.4, Math.sin(angle) * offset);
-        flame.scale.set(2.4 + (index % 2), 6.5 + (index % 3) * 1.2, 1);
-        flame.material.rotation = (index - 2.5) * 0.09;
-        flames.push(flame);
+        const offset = radius * (0.08 + (index % 3) * 0.025);
+        flame.position.set(
+          Math.cos(angle) * offset,
+          elevation * radius * 0.08,
+          Math.sin(angle) * offset,
+        );
+        flame.scale.setScalar(baseScale * 0.22);
+        flame.material.rotation = (index - flameCount / 2) * 0.16;
+        flames.push({
+          mesh: flame,
+          velocity: new THREE.Vector3(
+            Math.cos(angle) * radius * 0.12,
+            radius * (0.09 + (index % 4) * 0.012),
+            Math.sin(angle) * radius * 0.12,
+          ),
+          baseScale,
+          phase: index * 1.73,
+        });
         root.add(flame);
-      }
     }
-    root.add(fire, shock, light);
+    const sparks = createSparkBurst(heavySmoke ? 34 : 18, radius);
+    root.add(fire, shock, sparks.points, light);
     this.root.add(root);
-    this.effects.push({ root, age: 0, duration: heavySmoke ? 5.4 : 2.5, radius, fire, shock, smoke, flames, light });
+    this.effects.push({
+      root,
+      age: 0,
+      duration: heavySmoke ? 6.2 : 2.8,
+      radius,
+      fire,
+      shock,
+      smoke,
+      flames,
+      sparks,
+      light,
+    });
   }
 
   private updateEffects(dt: number): void {
@@ -289,28 +381,46 @@ export class CombatRenderer {
       const effect = this.effects[index];
       effect.age += dt;
       const t = Math.min(1, effect.age / effect.duration);
-      const flashT = Math.min(1, effect.age / Math.min(0.72, effect.duration));
-      effect.fire.scale.setScalar(2 + effect.radius * Math.sin(flashT * Math.PI) * 1.05);
-      effect.fire.material.opacity = Math.max(0, 1 - flashT);
-      effect.shock.scale.setScalar(1 + effect.radius * t * 1.25);
-      effect.shock.material.opacity = Math.max(0, 0.16 * (1 - t * 2.5));
-      effect.light.intensity = Math.max(0, 38 * (1 - flashT) ** 2 + (effect.flames.length > 0 ? 7 * (1 - t) : 0));
+      const fireT = Math.min(1, effect.age / Math.min(1.05, effect.duration));
+      const fireExpansion = 1 - Math.exp(-fireT * 5.4);
+      effect.fire.scale.setScalar(1.25 + effect.radius * 0.8 * fireExpansion * (1 - fireT * 0.24));
+      effect.fire.material.opacity = Math.max(0, (1 - fireT) ** 0.72);
+      const shockT = Math.min(1, effect.age / 0.48);
+      effect.shock.scale.setScalar(1 + effect.radius * shockT * 1.65);
+      effect.shock.material.opacity = Math.max(0, 0.1 * (1 - shockT) ** 2);
+      const peakLight = THREE.MathUtils.clamp(effect.radius * 1.35, 7, 30);
+      effect.light.intensity = Math.max(
+        0,
+        peakLight * (1 - Math.min(1, effect.age / 0.7)) ** 2 + Math.min(2.5, peakLight * 0.08) * (1 - t),
+      );
       for (let flameIndex = 0; flameIndex < effect.flames.length; flameIndex += 1) {
         const flame = effect.flames[flameIndex];
-        const flicker = 0.78 + Math.sin(effect.age * (12 + flameIndex * 0.8) + flameIndex) * 0.22;
-        flame.scale.set(
-          (2.4 + (flameIndex % 2)) * (0.82 + flicker * 0.24),
-          (6.5 + (flameIndex % 3) * 1.2) * flicker,
-          1,
-        );
-        flame.material.opacity = Math.max(0, Math.min(0.92, (1 - t) * 1.8) * flicker);
-        flame.material.rotation += dt * Math.sin(effect.age * 2.1 + flameIndex) * 0.08;
+        const flameT = Math.min(1, effect.age / 1.45);
+        const flicker = 0.82 + Math.sin(effect.age * (11 + flameIndex * 0.65) + flame.phase) * 0.18;
+        flame.mesh.position.addScaledVector(flame.velocity, dt * (1 - flameT * 0.7));
+        flame.mesh.scale.setScalar(flame.baseScale * (0.28 + flameT * 0.82) * flicker);
+        flame.mesh.material.opacity = Math.max(0, (1 - flameT) * 0.78 * flicker);
+        flame.mesh.material.rotation += dt * Math.sin(effect.age * 2.1 + flameIndex) * 0.16;
       }
       for (const particle of effect.smoke) {
         particle.mesh.position.addScaledVector(particle.velocity, dt);
-        particle.velocity.y += dt * 1.4;
-        particle.mesh.scale.multiplyScalar(1 + dt * 0.32);
-        particle.mesh.material.opacity = Math.max(0, 0.72 * (1 - t));
+        particle.velocity.y += dt * 0.7;
+        particle.mesh.scale.multiplyScalar(1 + dt * 0.25);
+        particle.mesh.material.opacity = Math.max(0, 0.68 * (1 - t) ** 0.72);
+      }
+      if (effect.sparks) {
+        const positions = effect.sparks.points.geometry.getAttribute("position") as THREE.BufferAttribute;
+        for (let sparkIndex = 0; sparkIndex < effect.sparks.velocities.length; sparkIndex += 1) {
+          effect.sparks.velocities[sparkIndex].y -= dt * 12;
+          positions.setXYZ(
+            sparkIndex,
+            positions.getX(sparkIndex) + effect.sparks.velocities[sparkIndex].x * dt,
+            positions.getY(sparkIndex) + effect.sparks.velocities[sparkIndex].y * dt,
+            positions.getZ(sparkIndex) + effect.sparks.velocities[sparkIndex].z * dt,
+          );
+        }
+        positions.needsUpdate = true;
+        effect.sparks.points.material.opacity = Math.max(0, 1 - effect.age / 1.65);
       }
       if (t < 1) continue;
       this.root.remove(effect.root);
@@ -325,6 +435,258 @@ export class CombatRenderer {
       if (!effect) break;
       this.root.remove(effect.root);
       disposeObject(effect.root);
+    }
+  }
+
+  private spawnDebris(position: Vec3, fuelSite: boolean, surfaceHeight: number): void {
+    while (this.debrisFields.length >= 7) {
+      const oldest = this.debrisFields.shift();
+      if (!oldest) break;
+      this.root.remove(oldest.root);
+      disposeObject(oldest.root);
+    }
+    const root = new THREE.Group();
+    root.position.copy(pointToThree(position));
+    const smallCount = fuelSite ? 22 : 15;
+    const smallMesh = new THREE.InstancedMesh(
+      new THREE.TetrahedronGeometry(0.8, 0),
+      new THREE.MeshStandardMaterial({
+        color: fuelSite ? 0x282723 : 0x303638,
+        roughness: 0.78,
+        metalness: 0.48,
+        flatShading: true,
+      }),
+      smallCount,
+    );
+    const smallPieces: DebrisPiece[] = [];
+    for (let index = 0; index < smallCount; index += 1) {
+      const angle = index * 2.39996;
+      const horizontalSpeed = (fuelSite ? 11 : 8) + (index % 5) * 2.1;
+      smallPieces.push({
+        position: new THREE.Vector3(0, 0, 0),
+        velocity: new THREE.Vector3(
+          Math.cos(angle) * horizontalSpeed,
+          9 + (index % 7) * 2.4,
+          Math.sin(angle) * horizontalSpeed,
+        ),
+        rotation: new THREE.Quaternion().setFromEuler(new THREE.Euler(index * 0.7, angle, index * 0.31)),
+        angularVelocity: new THREE.Vector3(1.8 + index % 3, 2.6 + index % 4, 1.2 + index % 5),
+        scale: new THREE.Vector3(
+          0.45 + (index % 4) * 0.22,
+          0.16 + (index % 3) * 0.13,
+          0.65 + (index % 5) * 0.18,
+        ),
+        settled: false,
+      });
+    }
+    const largeCount = fuelSite ? 11 : 7;
+    const largeMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1, 2, 1, 2),
+      new THREE.MeshStandardMaterial({
+        color: fuelSite ? 0x4b4a44 : 0x555a59,
+        roughness: 0.7,
+        metalness: 0.58,
+        flatShading: true,
+      }),
+      largeCount,
+    );
+    const largePieces: DebrisPiece[] = [];
+    for (let index = 0; index < largeCount; index += 1) {
+      const angle = index * 2.39996 + 0.46;
+      const speed = (fuelSite ? 8.5 : 7) + (index % 4) * 1.7;
+      const isLongPanel = index % 3 !== 0;
+      largePieces.push({
+        position: new THREE.Vector3(0, 0.5 + (index % 3) * 0.35, 0),
+        velocity: new THREE.Vector3(
+          Math.cos(angle) * speed,
+          11 + (index % 5) * 2.2,
+          Math.sin(angle) * speed,
+        ),
+        rotation: new THREE.Quaternion().setFromEuler(new THREE.Euler(index * 0.42, angle, index * 0.73)),
+        angularVelocity: new THREE.Vector3(0.9 + index % 2, 1.2 + index % 3, 1.5 + index % 4),
+        scale: fuelSite
+          ? new THREE.Vector3(
+            isLongPanel ? 2.1 + (index % 3) * 0.65 : 1.35,
+            isLongPanel ? 0.18 + (index % 2) * 0.12 : 0.75,
+            isLongPanel ? 3.1 + (index % 2) * 1.15 : 1.5,
+          )
+          : new THREE.Vector3(
+            isLongPanel ? 3.4 + (index % 3) * 0.8 : 1.1,
+            isLongPanel ? 0.13 : 0.7,
+            isLongPanel ? 1.15 + (index % 2) * 0.35 : 1.3,
+          ),
+        settled: false,
+      });
+    }
+    for (const mesh of [smallMesh, largeMesh]) {
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    }
+    const scorch = new THREE.Mesh(
+      new THREE.PlaneGeometry(fuelSite ? 26 : 12, fuelSite ? 26 : 12),
+      new THREE.MeshBasicMaterial({
+        map: this.scorchTexture,
+        color: 0x201c18,
+        transparent: true,
+        opacity: fuelSite ? 0.78 : 0.58,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+      }),
+    );
+    scorch.rotation.x = -Math.PI / 2;
+    const floorY = surfaceHeight - position.z + 0.08;
+    scorch.position.y = floorY + 0.04;
+    const ruins = createRuinCluster(fuelSite, floorY);
+    root.add(scorch, ruins, smallMesh, largeMesh);
+    this.root.add(root);
+    const field: DebrisField = {
+      root,
+      batches: [
+        { mesh: smallMesh, pieces: smallPieces },
+        { mesh: largeMesh, pieces: largePieces },
+      ],
+      floorY,
+      age: 0,
+      active: true,
+    };
+    this.debrisFields.push(field);
+    this.updateDebrisField(field, 0);
+  }
+
+  private updateDebris(dt: number): void {
+    for (const field of this.debrisFields) {
+      if (field.active) this.updateDebrisField(field, dt);
+    }
+  }
+
+  private updateDebrisField(field: DebrisField, dt: number): void {
+    if (!field.active && dt > 0) return;
+    field.age += dt;
+    const matrix = new THREE.Matrix4();
+    const spin = new THREE.Quaternion();
+    let movingPieces = 0;
+    for (const batch of field.batches) {
+      for (let index = 0; index < batch.pieces.length; index += 1) {
+        const piece = batch.pieces[index];
+        if (!piece.settled && dt > 0) {
+          piece.velocity.y -= 18 * dt;
+          piece.position.addScaledVector(piece.velocity, dt);
+          spin.setFromEuler(new THREE.Euler(
+            piece.angularVelocity.x * dt,
+            piece.angularVelocity.y * dt,
+            piece.angularVelocity.z * dt,
+          ));
+          piece.rotation.multiply(spin);
+          if (piece.position.y <= field.floorY) {
+            piece.position.y = field.floorY;
+            piece.velocity.y = Math.abs(piece.velocity.y) * 0.26;
+            piece.velocity.x *= 0.52;
+            piece.velocity.z *= 0.52;
+            if (piece.velocity.y < 1.3 || field.age > 4) piece.settled = true;
+          }
+        }
+        if (!piece.settled) movingPieces += 1;
+        matrix.compose(piece.position, piece.rotation, piece.scale);
+        batch.mesh.setMatrixAt(index, matrix);
+      }
+      batch.mesh.instanceMatrix.needsUpdate = true;
+    }
+    field.active = movingPieces > 0;
+  }
+
+  private spawnBurningSite(position: Vec3): void {
+    if (this.burningSites.length >= 5) return;
+    const root = new THREE.Group();
+    root.position.copy(pointToThree(position));
+    root.name = "Persistent burning oil-site plume";
+    const count = 26;
+    const positions = new Float32Array(count * 3);
+    const phases = new Float32Array(count);
+    const drift = new Float32Array(count);
+    for (let index = 0; index < count; index += 1) {
+      phases[index] = index / count;
+      drift[index] = index * 2.39996 + (index % 4) * 0.37;
+    }
+    const smokeGeometry = new THREE.BufferGeometry();
+    smokeGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const smoke = new THREE.Points(
+      smokeGeometry,
+      new THREE.PointsMaterial({
+        map: this.smokeTexture,
+        color: 0x292b2b,
+        size: 34,
+        sizeAttenuation: true,
+        transparent: true,
+        opacity: 0.5,
+        alphaTest: 0.015,
+        depthWrite: false,
+        fog: true,
+      }),
+    );
+    smoke.frustumCulled = false;
+    smoke.renderOrder = 2;
+    const flames: THREE.Sprite[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const flame = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: this.explosionTexture,
+        color: index % 2 === 0 ? 0xff7b2b : 0xffb044,
+        transparent: true,
+        opacity: 0.62,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      const angle = index * Math.PI * 0.5 + 0.4;
+      flame.position.set(Math.cos(angle) * 3.4, -0.2 + (index % 2) * 1.2, Math.sin(angle) * 3.4);
+      flame.scale.set(7, 9, 1);
+      flames.push(flame);
+    }
+    root.add(smoke, ...flames);
+    this.root.add(root);
+    const site: BurningSite = {
+      root,
+      smoke,
+      phases,
+      drift,
+      flames,
+      baseY: -3.12,
+      age: 0,
+    };
+    this.burningSites.push(site);
+    this.updateBurningSite(site, 0);
+  }
+
+  private updateBurningSites(dt: number): void {
+    for (const site of this.burningSites) this.updateBurningSite(site, dt);
+  }
+
+  private updateBurningSite(site: BurningSite, dt: number): void {
+    site.age += dt;
+    const positions = site.smoke.geometry.getAttribute("position") as THREE.BufferAttribute;
+    for (let index = 0; index < site.phases.length; index += 1) {
+      const life = (site.phases[index] + site.age * (0.022 + (index % 5) * 0.0018)) % 1;
+      const radius = 2.4 + life * 8.5;
+      const angle = site.drift[index] + site.age * (0.09 + (index % 3) * 0.018);
+      const turbulentX = Math.sin(site.age * 0.7 + index * 1.31) * (1.2 + life * 2.6);
+      const turbulentZ = Math.cos(site.age * 0.58 + index * 0.97) * (1 + life * 2.2);
+      positions.setXYZ(
+        index,
+        Math.cos(angle) * radius + turbulentX,
+        site.baseY + 5 + life * 132,
+        Math.sin(angle) * radius + turbulentZ,
+      );
+    }
+    positions.needsUpdate = true;
+    site.smoke.material.opacity = 0.44 + Math.sin(site.age * 0.37) * 0.035;
+    for (let index = 0; index < site.flames.length; index += 1) {
+      const flame = site.flames[index];
+      const flicker = 0.82
+        + Math.sin(site.age * (7.8 + index * 0.71) + index * 1.43) * 0.16
+        + Math.sin(site.age * 3.1 + index) * 0.06;
+      flame.scale.set(7.5 * flicker, 10.5 * flicker, 1);
+      flame.material.opacity = 0.5 + flicker * 0.16;
+      flame.material.rotation = Math.sin(site.age * 1.7 + index) * 0.12;
     }
   }
 }
@@ -348,23 +710,34 @@ function createBarrelClusterMarker(barrels: ExplosiveBarrelState[], clusterIndex
   const root = new THREE.Group();
   root.name = `White canister target ${clusterIndex + 1}`;
   root.position.copy(pointToThree(average));
+  const concrete = new THREE.MeshStandardMaterial({ color: 0x74766f, roughness: 0.98, metalness: 0 });
+  const curbMaterial = new THREE.MeshStandardMaterial({ color: 0x92948c, roughness: 0.92, metalness: 0.02 });
   const pad = new THREE.Mesh(
-    new THREE.CircleGeometry(15, 32),
-    new THREE.MeshStandardMaterial({ color: 0xb9bab3, roughness: 0.96, metalness: 0 }),
+    new THREE.BoxGeometry(22, 0.26, 17),
+    concrete,
   );
-  pad.rotation.x = -Math.PI / 2;
-  pad.position.y = -3.04;
+  pad.position.y = -3.08;
   pad.receiveShadow = true;
+  const curbs = [
+    new THREE.Mesh(new THREE.BoxGeometry(23, 0.55, 0.46), curbMaterial),
+    new THREE.Mesh(new THREE.BoxGeometry(23, 0.55, 0.46), curbMaterial),
+    new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.55, 17), curbMaterial),
+    new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.55, 17), curbMaterial),
+  ];
+  curbs[0].position.set(0, -2.82, -8.28);
+  curbs[1].position.set(0, -2.82, 8.28);
+  curbs[2].position.set(-11.28, -2.82, 0);
+  curbs[3].position.set(11.28, -2.82, 0);
   const flare = createTargetStrobe();
-  flare.position.y = 8.4;
+  flare.position.y = 6.4;
   const fixture = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.22, 0.3, 1.35, 10),
-    new THREE.MeshStandardMaterial({ color: 0xe9ece7, emissive: 0xfff4d0, emissiveIntensity: 1.2 }),
+    new THREE.CylinderGeometry(0.16, 0.24, 1.05, 10),
+    new THREE.MeshStandardMaterial({ color: 0xc3c6c1, emissive: 0xffe2a8, emissiveIntensity: 0.5 }),
   );
-  fixture.position.set(0, 4.05, 0);
-  const light = new THREE.PointLight(0xfff3ce, 5.5, 48, 2);
-  light.position.y = 6.5;
-  root.add(pad, fixture, flare, light);
+  fixture.position.set(0, 3.8, 0);
+  const light = new THREE.PointLight(0xffd596, 1.8, 26, 2);
+  light.position.y = 5.2;
+  root.add(pad, ...curbs, fixture, flare, light);
   return {
     root,
     barrelIds: barrels.map((barrel) => barrel.id),
@@ -499,6 +872,57 @@ function createAirDefense(defense: AirDefenseState): {
   return { root, turret, radar };
 }
 
+function createRuinCluster(fuelSite: boolean, floorY: number): THREE.InstancedMesh {
+  const count = fuelSite ? 15 : 8;
+  const ruins = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshStandardMaterial({
+      color: fuelSite ? 0x3a3731 : 0x3b4141,
+      roughness: 0.9,
+      metalness: fuelSite ? 0.32 : 0.52,
+      flatShading: true,
+    }),
+    count,
+  );
+  const matrix = new THREE.Matrix4();
+  const rotation = new THREE.Quaternion();
+  const color = new THREE.Color();
+  for (let index = 0; index < count; index += 1) {
+    const angle = index * 2.39996 + (fuelSite ? 0.2 : 0.85);
+    const distance = (fuelSite ? 4.5 : 2.4) + (index % 5) * (fuelSite ? 1.35 : 0.82);
+    const scale = fuelSite
+      ? new THREE.Vector3(
+        1.1 + (index % 4) * 0.62,
+        0.24 + (index % 3) * 0.2,
+        1.6 + (index % 5) * 0.56,
+      )
+      : new THREE.Vector3(
+        1.6 + (index % 4) * 0.8,
+        0.12 + (index % 2) * 0.08,
+        0.65 + (index % 3) * 0.35,
+      );
+    const position = new THREE.Vector3(
+      Math.cos(angle) * distance,
+      floorY + scale.y * 0.5,
+      Math.sin(angle) * distance,
+    );
+    rotation.setFromEuler(new THREE.Euler(
+      index % 4 === 0 ? 0.18 : 0,
+      angle + index * 0.27,
+      index % 5 === 0 ? 0.12 : 0,
+    ));
+    matrix.compose(position, rotation, scale);
+    ruins.setMatrixAt(index, matrix);
+    color.setHex(index % 3 === 0 ? 0x211f1c : index % 3 === 1 ? 0x4a453d : 0x55514a);
+    ruins.setColorAt(index, color);
+  }
+  ruins.instanceMatrix.needsUpdate = true;
+  if (ruins.instanceColor) ruins.instanceColor.needsUpdate = true;
+  ruins.receiveShadow = true;
+  ruins.name = fuelSite ? "Persistent large fuel-site ruins" : "Persistent drone wreckage";
+  return ruins;
+}
+
 function createTracerBatch(): THREE.InstancedMesh {
   const batch = new THREE.InstancedMesh(
     new THREE.CylinderGeometry(0.16, 0.24, 11, 6),
@@ -564,61 +988,102 @@ function pointToThree(point: Vec3): THREE.Vector3 {
   return new THREE.Vector3(point.x, point.z, -point.y);
 }
 
+function loadFuelExplosionTexture(): THREE.Texture {
+  const texture = new THREE.TextureLoader().load("/textures/vfx/fuel-explosion-v2.png");
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.userData.aerocartShared = true;
+  return texture;
+}
+
+function createSparkBurst(count: number, radius: number): {
+  points: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  velocities: THREE.Vector3[];
+} {
+  const positions = new Float32Array(count * 3);
+  const velocities: THREE.Vector3[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const angle = index * 2.39996;
+    const elevation = -0.2 + ((index * 11) % count) / Math.max(1, count - 1) * 0.95;
+    const speed = radius * (0.55 + (index % 7) * 0.07);
+    velocities.push(new THREE.Vector3(
+      Math.cos(angle) * Math.cos(elevation) * speed,
+      Math.sin(elevation) * speed + radius * 0.24,
+      Math.sin(angle) * Math.cos(elevation) * speed,
+    ));
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: 0xffc35a,
+    size: Math.max(0.18, radius * 0.014),
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 1,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  return { points: new THREE.Points(geometry, material), velocities };
+}
+
 function disposeObject(root: THREE.Object3D): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   root.traverse((object) => {
-    if (object instanceof THREE.Mesh || object instanceof THREE.Line || object instanceof THREE.Sprite) {
-      if (object instanceof THREE.Mesh || object instanceof THREE.Line) geometries.add(object.geometry);
+    if (
+      object instanceof THREE.Mesh
+      || object instanceof THREE.Line
+      || object instanceof THREE.Points
+      || object instanceof THREE.Sprite
+    ) {
+      if (
+        object instanceof THREE.Mesh
+        || object instanceof THREE.Line
+        || object instanceof THREE.Points
+      ) geometries.add(object.geometry);
       const objectMaterials = Array.isArray(object.material) ? object.material : [object.material];
       objectMaterials.forEach((material) => materials.add(material));
     }
   });
   geometries.forEach((geometry) => geometry.dispose());
   materials.forEach((material) => {
-    if ("map" in material && material.map instanceof THREE.Texture) material.map.dispose();
+    if (
+      "map" in material
+      && material.map instanceof THREE.Texture
+      && !material.map.userData.aerocartShared
+    ) material.map.dispose();
     material.dispose();
   });
 }
 
-function createExplosionTexture(): THREE.CanvasTexture {
+function createScorchTexture(): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
-  canvas.width = 256;
-  canvas.height = 256;
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("Canvas 2D is unavailable for explosion texture");
-  const gradient = context.createRadialGradient(128, 128, 4, 128, 128, 124);
-  gradient.addColorStop(0, "rgba(255,255,235,1)");
-  gradient.addColorStop(0.13, "rgba(255,224,130,.98)");
-  gradient.addColorStop(0.38, "rgba(255,116,26,.88)");
-  gradient.addColorStop(0.7, "rgba(156,34,8,.38)");
-  gradient.addColorStop(1, "rgba(35,8,2,0)");
-  context.fillStyle = gradient;
-  context.fillRect(0, 0, 256, 256);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
-  return texture;
-}
-
-function createFlameTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement("canvas");
-  canvas.width = 96;
+  canvas.width = 192;
   canvas.height = 192;
   const context = canvas.getContext("2d");
-  if (!context) throw new Error("Canvas 2D is unavailable for flame texture");
-  const gradient = context.createRadialGradient(48, 144, 5, 48, 122, 86);
-  gradient.addColorStop(0, "rgba(255,247,190,1)");
-  gradient.addColorStop(0.2, "rgba(255,176,45,.96)");
-  gradient.addColorStop(0.55, "rgba(234,66,12,.72)");
-  gradient.addColorStop(1, "rgba(90,14,3,0)");
-  context.fillStyle = gradient;
-  context.fillRect(0, 0, 96, 192);
+  if (!context) throw new Error("Canvas 2D is unavailable for scorch texture");
+  context.clearRect(0, 0, 192, 192);
+  const center = 96;
+  for (let ring = 0; ring < 22; ring += 1) {
+    const angle = ring * 2.39996;
+    const distance = 12 + (ring % 8) * 8.8;
+    const x = center + Math.cos(angle) * distance;
+    const y = center + Math.sin(angle) * distance * 0.82;
+    const radius = 23 + (ring % 5) * 6;
+    const gradient = context.createRadialGradient(x, y, 1, x, y, radius);
+    gradient.addColorStop(0, `rgba(18,14,11,${0.24 + (ring % 3) * 0.07})`);
+    gradient.addColorStop(0.55, "rgba(30,23,18,.16)");
+    gradient.addColorStop(1, "rgba(32,24,18,0)");
+    context.fillStyle = gradient;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  texture.userData.aerocartShared = true;
   return texture;
 }
 
@@ -647,6 +1112,7 @@ function createSmokeTexture(): THREE.CanvasTexture {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.minFilter = THREE.LinearFilter;
   texture.generateMipmaps = false;
+  texture.userData.aerocartShared = true;
   return texture;
 }
 

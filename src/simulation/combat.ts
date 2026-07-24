@@ -10,13 +10,15 @@ import type {
 } from "../types";
 import { add, clamp, distance2d, dot, length, normalize, scale, subtract } from "./math";
 
-const MISSILE_RANGE = 4_800;
-const TRACER_RANGE = 2_650;
+const MISSILE_RANGE = 3_600;
+const TRACER_RANGE = 1_750;
 const BARREL_BLAST_RADIUS = 58;
-const DRONE_HIT_RADIUS = 10;
+const DRONE_HIT_RADIUS = 5.5;
+const ENGAGEMENT_GRACE_SECONDS = 12;
 
 export type SurfaceSampler = (x: number, y: number) => number;
 export type PlacementBlocker = (x: number, y: number) => boolean;
+export type SegmentBlocker = (start: Vec3, end: Vec3) => boolean;
 
 export interface CombatStepResult {
   events: CombatEvent[];
@@ -73,8 +75,8 @@ export function createCombatState(
   const airDefenses: AirDefenseState[] = defenseOffsets.map(([along, across], index) => ({
     id: `sam-${index + 1}`,
     position: at(along, across),
-    missileCooldown: 2.2 + index * 1.35,
-    tracerCooldown: 0.8 + index * 0.45,
+    missileCooldown: 5.2 + index * 1.8,
+    tracerCooldown: 2.4 + index * 0.65,
     burstShots: 0,
     shotsFired: 0,
     alive: true,
@@ -99,6 +101,7 @@ export function stepCombat(
   cargo: CargoState | null,
   dt: number,
   surfaceAt: SurfaceSampler,
+  segmentBlocked: SegmentBlocker = () => false,
 ): CombatStepResult {
   const events: CombatEvent[] = [];
   state.time += dt;
@@ -116,22 +119,24 @@ export function stepCombat(
     defense.tracerCooldown -= dt;
     const horizontalRange = distance2d(defense.position, flight.position);
     const altitude = flight.position.z - defense.position.z;
-    const canEngage = state.time >= 7 && altitude >= 25 && horizontalRange <= MISSILE_RANGE;
+    const canEngage = state.time >= ENGAGEMENT_GRACE_SECONDS
+      && altitude >= 25
+      && horizontalRange <= MISSILE_RANGE;
     if (!canEngage) continue;
 
     const activeFromSite = state.missiles.filter((missile) => missile.active && missile.sourceId === defense.id).length;
-    if (defense.missileCooldown <= 0 && activeFromSite < 2) {
+    if (defense.missileCooldown <= 0 && activeFromSite < 1) {
       launchMissile(state, defense, flight, events);
-      defense.missileCooldown = 6.4 + deterministicNoise(defense.shotsFired, defense.position.x) * 2.3;
+      defense.missileCooldown = 11.5 + deterministicNoise(defense.shotsFired, defense.position.x) * 3.2;
     }
 
     if (horizontalRange <= TRACER_RANGE && defense.tracerCooldown <= 0) {
-      if (defense.burstShots <= 0) defense.burstShots = 5;
+      if (defense.burstShots <= 0) defense.burstShots = 3;
       fireTracer(state, defense, flight, events);
       defense.burstShots -= 1;
       defense.tracerCooldown = defense.burstShots > 0
-        ? 0.11
-        : 2.1 + deterministicNoise(defense.shotsFired, defense.position.y) * 1.2;
+        ? 0.17
+        : 3.8 + deterministicNoise(defense.shotsFired, defense.position.y) * 1.6;
     }
   }
 
@@ -139,9 +144,13 @@ export function stepCombat(
     tracer.previousPosition = { ...tracer.position };
     tracer.position = add(tracer.position, scale(tracer.velocity, dt));
     tracer.ttl -= dt;
+    if (segmentBlocked(tracer.previousPosition, tracer.position)) {
+      tracer.ttl = 0;
+      continue;
+    }
     if (distancePointToSegment(flight.position, tracer.previousPosition, tracer.position) <= DRONE_HIT_RADIUS) {
       tracer.ttl = 0;
-      applyDamage(state, 1.25, "tracer", events);
+      applyDamage(state, 0.65, "tracer", events);
       continue;
     }
     if (tracer.position.z <= surfaceAt(tracer.position.x, tracer.position.y) + 0.35) tracer.ttl = 0;
@@ -151,11 +160,16 @@ export function stepCombat(
   for (const missile of state.missiles) {
     if (!missile.active) continue;
     stepMissile(missile, flight, dt);
+    if (segmentBlocked(missile.previousPosition, missile.position)) {
+      missile.active = false;
+      events.push({ type: "missile-exploded", position: { ...missile.position }, hit: false });
+      continue;
+    }
     const hitDistance = distancePointToSegment(flight.position, missile.previousPosition, missile.position);
-    if (hitDistance <= 13.5) {
+    if (hitDistance <= 8.5) {
       missile.active = false;
       events.push({ type: "missile-exploded", position: { ...missile.position }, hit: true });
-      applyDamage(state, clamp(50 - hitDistance * 1.35, 32, 50), "missile", events);
+      applyDamage(state, clamp(38 - hitDistance * 1.25, 24, 38), "missile", events);
       continue;
     }
     const ground = surfaceAt(missile.position.x, missile.position.y);
@@ -215,8 +229,8 @@ export function resetCombatForRespawn(state: CombatState): void {
   state.missiles = [];
   state.tracers = [];
   for (const defense of state.airDefenses) {
-    defense.missileCooldown = Math.max(defense.missileCooldown, 2.4);
-    defense.tracerCooldown = Math.max(defense.tracerCooldown, 1.1);
+    defense.missileCooldown = Math.max(defense.missileCooldown, 5.5);
+    defense.tracerCooldown = Math.max(defense.tracerCooldown, 2.8);
     defense.burstShots = 0;
   }
 }
@@ -250,12 +264,12 @@ function stepMissile(missile: HomingMissileState, flight: FlightState, dt: numbe
   missile.age += dt;
   const distance = distance3d(missile.position, flight.position);
   const timeToTarget = clamp(distance / Math.max(120, length(missile.velocity)), 0.08, 1.1);
-  const intercept = add(flight.position, scale(flight.velocity, timeToTarget * 0.72));
+  const intercept = add(flight.position, scale(flight.velocity, timeToTarget * 0.58));
   const desiredDirection = normalize(subtract(intercept, missile.position));
   const currentDirection = normalize(missile.velocity);
-  const turnBlend = clamp((1.15 + missile.age * 0.055) * dt, 0, 0.16);
+  const turnBlend = clamp((0.88 + missile.age * 0.042) * dt, 0, 0.12);
   const steered = normalize(add(scale(currentDirection, 1 - turnBlend), scale(desiredDirection, turnBlend)));
-  const speed = clamp(length(missile.velocity) + dt * 32, 92, 255);
+  const speed = clamp(length(missile.velocity) + dt * 25, 92, 215);
   missile.velocity = scale(steered, speed);
   missile.position = add(missile.position, scale(missile.velocity, dt));
 }
@@ -272,7 +286,7 @@ function fireTracer(
   const shotIndex = defense.shotsFired++;
   const noiseA = deterministicNoise(shotIndex * 2 + 1, defense.position.x);
   const noiseB = deterministicNoise(shotIndex * 2 + 2, defense.position.y);
-  const spreadRadius = shotIndex % 5 === 2 ? noiseA * 7 : noiseA * (10 + range * 0.006);
+  const spreadRadius = shotIndex % 5 === 2 ? 5 + noiseA * 9 : 14 + noiseA * (12 + range * 0.009);
   const spreadAngle = noiseB * Math.PI * 2;
   const aim = add(predicted, {
     x: Math.cos(spreadAngle) * spreadRadius,

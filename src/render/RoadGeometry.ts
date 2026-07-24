@@ -37,7 +37,7 @@ export function createRoadMesh(
 function roadMaterial(anisotropy: number): THREE.MeshStandardMaterial {
   if (sharedRoadMaterial) return sharedRoadMaterial;
   const material = new THREE.MeshStandardMaterial({
-    map: createAsphaltTexture(anisotropy), color: 0x777a78, roughness: 0.88, metalness: 0.015, side: THREE.DoubleSide,
+    map: createAsphaltTexture(anisotropy), color: 0xc5c5c0, roughness: 0.91, metalness: 0.008, side: THREE.DoubleSide,
   });
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
@@ -48,10 +48,14 @@ function roadMaterial(anisotropy: number): THREE.MeshStandardMaterial {
       .replace("#include <map_fragment>", `#include <map_fragment>
         float centerLine = 1.0 - smoothstep(0.012, 0.032, abs(vMapUv.y - 0.5));
         float dash = step(0.46, fract(vMapUv.x * 0.18));
+        float edgeWear = smoothstep(0.72, 0.98, abs(vMapUv.y * 2.0 - 1.0));
+        float wheelTracks = exp(-pow(abs(vMapUv.y - 0.28) * 18.0, 2.0))
+          + exp(-pow(abs(vMapUv.y - 0.72) * 18.0, 2.0));
+        diffuseColor.rgb *= 1.0 - edgeWear * 0.12 - wheelTracks * 0.035;
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.84, 0.67), centerLine * dash * step(0.5, vLaneMark) * 0.78);
       `);
   };
-  material.customProgramCacheKey = () => "aerocart-continuous-road-v2";
+  material.customProgramCacheKey = () => "aerocart-continuous-road-v3";
   material.userData.aerocartShared = true;
   sharedRoadMaterial = material;
   return material;
@@ -126,11 +130,30 @@ function createAsphaltTexture(anisotropy: number): THREE.CanvasTexture {
     context.fillStyle = `rgba(${lightness},${lightness + 2},${lightness + 1},.24)`;
     context.fillRect(x, y, 1 + (state & 1), 1 + ((state >>> 1) & 1));
   }
+  context.strokeStyle = "rgba(28,31,30,.17)";
+  context.lineWidth = 2;
+  for (let crack = 0; crack < 28; crack += 1) {
+    state = Math.imul(state ^ (state >>> 15), 2246822519);
+    const x = (state >>> 0) % size;
+    state = Math.imul(state ^ (state >>> 13), 3266489917);
+    const y = (state >>> 0) % size;
+    context.beginPath();
+    context.moveTo(x, y);
+    context.lineTo(x + 12 + (crack % 4) * 7, y + 8 - (crack % 3) * 6);
+    context.lineTo(x + 21 + (crack % 5) * 5, y + 4 + (crack % 4) * 3);
+    context.stroke();
+  }
+  for (let patch = 0; patch < 12; patch += 1) {
+    const x = (patch * 137 + 31) % size;
+    const y = (patch * 83 + 57) % size;
+    context.fillStyle = patch % 2 === 0 ? "rgba(36,39,38,.11)" : "rgba(112,113,109,.08)";
+    context.fillRect(x, y, 34 + (patch % 4) * 9, 14 + (patch % 3) * 7);
+  }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.anisotropy = Math.min(8, anisotropy);
+  texture.anisotropy = Math.min(16, anisotropy);
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   return texture;
 }

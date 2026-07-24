@@ -30,6 +30,7 @@ import type {
 import { AppUI } from "./ui/AppUI";
 
 const IMPACT_CINEMATIC_SECONDS = 4.8;
+const MAX_FIXED_STEPS_PER_FRAME = 4;
 
 class AerocartApp {
   private readonly ui: AppUI;
@@ -94,6 +95,17 @@ class AerocartApp {
 
   private readonly frame = (time: number): void => {
     if (!this.running) return;
+    requestAnimationFrame(this.frame);
+    try {
+      this.advanceFrame(time);
+    } catch (error) {
+      console.error("AEROCART simulation frame failed", error);
+      this.pauseFlight();
+      this.ui.showToast("Симуляция остановлена безопасно. Нажмите R для перезапуска.", "warning");
+    }
+  };
+
+  private advanceFrame(time: number): void {
     const frameDelta = clamp((time - this.lastFrameTime) / 1000, 0, MAX_FRAME_DELTA);
     this.lastFrameTime = time;
     this.smoothedFps += ((frameDelta > 0 ? 1 / frameDelta : 60) - this.smoothedFps) * 0.08;
@@ -110,9 +122,20 @@ class AerocartApp {
         this.ui.setCameraMode(this.cameraMode);
       }
       this.accumulator += frameDelta;
-      while (this.accumulator >= FIXED_TIME_STEP && this.phase === "flight") {
+      let fixedSteps = 0;
+      while (
+        this.accumulator >= FIXED_TIME_STEP
+        && this.phase === "flight"
+        && fixedSteps < MAX_FIXED_STEPS_PER_FRAME
+      ) {
         this.fixedUpdate(actions.controls, FIXED_TIME_STEP);
         this.accumulator -= FIXED_TIME_STEP;
+        fixedSteps += 1;
+      }
+      // Do not let a single slow streaming/geometry frame create a catch-up
+      // spiral. The simulation resumes from the newest complete fixed step.
+      if (fixedSteps === MAX_FIXED_STEPS_PER_FRAME && this.accumulator >= FIXED_TIME_STEP) {
+        this.accumulator %= FIXED_TIME_STEP;
       }
       this.flightWorld.updateAircraft(this.flight, this.cameraMode, frameDelta);
       this.hudAccumulator += frameDelta;
@@ -122,8 +145,7 @@ class AerocartApp {
       }
     }
     this.flightWorld.render();
-    requestAnimationFrame(this.frame);
-  };
+  }
 
   private fixedUpdate(controls: Parameters<typeof stepFlight>[1], dt: number): void {
     if (!this.flight || !this.mission || !this.preparedArea || !this.combat) return;
@@ -155,6 +177,7 @@ class AerocartApp {
       null,
       dt,
       (x, y) => this.flightWorld.surfaceHeightAt(x, y),
+      (start, end) => this.flightWorld.segmentHitsBuilding(start, end),
     );
     this.flightWorld.updateCombatVisuals(this.combat, combatResult.events, this.flight.position, dt);
     const canisterExplosions = combatResult.events.filter((event) => event.type === "barrel-exploded");

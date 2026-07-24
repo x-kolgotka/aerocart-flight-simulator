@@ -249,7 +249,7 @@ function template(): string {
           ${droneCards()}
         </div>
         <div class="hangar-controls" aria-label="Управление беспилотником">
-          <span><kbd>W · S</kbd> высота</span>
+          <span><kbd>W · S</kbd> пикирование · набор</span>
           <span><kbd>A · D</kbd> поворот</span>
           <span><kbd>МЫШЬ</kbd> точное управление</span>
           <span><kbd>SHIFT · CTRL</kbd> тяга</span>

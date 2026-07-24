@@ -163,6 +163,7 @@ export interface FlightState {
   position: Vec3;
   previousPosition: Vec3;
   velocity: Vec3;
+  referenceSpeed: number;
   pitch: number;
   roll: number;
   yaw: number;

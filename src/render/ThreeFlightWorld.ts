@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Sky } from "three/addons/objects/Sky.js";
-import RAPIER from "@dimforge/rapier3d-compat";
 import type {
   CameraMode,
   CargoState,
@@ -29,6 +28,17 @@ const FEATURE_STREAM_RADIUS = 2_200;
 const FEATURE_RETAIN_RADIUS = 4_500;
 const COMBAT_TERRAIN_HALF_SIZE = 6_000;
 const TERRAIN_GRID_RESOLUTION = 257;
+const RENDER_CELLS_PER_FEATURE_CHUNK = 4;
+const MAX_RENDER_PIXELS = 2_500_000;
+
+interface FeatureBuildJob {
+  chunk: WorldChunk;
+  cellId: string;
+  centerX: number;
+  centerY: number;
+  origin: [number, number];
+  features: GeneratedFeatureSet;
+}
 
 export class ThreeFlightWorld {
   readonly collisionSample: CollisionSample = {
@@ -53,7 +63,7 @@ export class ThreeFlightWorld {
     new THREE.BoxGeometry(1.2, 0.85, 0.8),
     new THREE.MeshStandardMaterial({ color: 0xf5a623, roughness: 0.55, metalness: 0.12 }),
   );
-  private readonly sun = new THREE.DirectionalLight(0xffdfbd, 3.05);
+  private readonly sun = new THREE.DirectionalLight(0xffefd9, 2.35);
   private readonly resizeObserver: ResizeObserver;
   private readonly gltfLoader = new GLTFLoader();
   private readonly waterMaterial = createCoastalWaterMaterial();
@@ -63,7 +73,7 @@ export class ThreeFlightWorld {
   private features: GeneratedFeatureSet = { roads: [], buildings: [], water: [] };
   private readonly loadedFeatureChunks = new Map<string, GeneratedFeatureSet>();
   private readonly featureChunkLoads = new Map<string, Promise<void>>();
-  private readonly featureBuildQueue: Array<{ chunk: WorldChunk; features: GeneratedFeatureSet }> = [];
+  private readonly featureBuildQueue: FeatureBuildJob[] = [];
   private featureDataDirty = false;
   private readonly buildingCells = new Map<string, GeneratedBuilding[]>();
   private aircraft: THREE.Group | null = null;
@@ -78,11 +88,8 @@ export class ThreeFlightWorld {
   private readonly cameraPosition = new THREE.Vector3();
   private cinematicTarget: THREE.Vector3 | null = null;
   private cinematicTime = 0;
-  private rapierWorld: RAPIER.World | null = null;
-  private droneShape: RAPIER.Cuboid | null = null;
   private running = false;
   private lastFeatureCenter = new THREE.Vector2(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
-  private lastColliderCenter = new THREE.Vector2(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
   private currentPixelRatio = Math.min(window.devicePixelRatio, 1);
   private frameRateAverage = 60;
   private qualityAccumulator = 0;
@@ -93,28 +100,23 @@ export class ThreeFlightWorld {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.92;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMappingExposure = 1.05;
+    // At flight altitude, facade shadow-map sampling is visually negligible but
+    // expensive across a dense city. Normal-based direct lighting keeps volume
+    // without rendering another full scene pass every frame.
+    this.renderer.shadowMap.enabled = false;
+    this.currentPixelRatio = this.maximumPixelRatio();
     this.renderer.setPixelRatio(this.currentPixelRatio);
     this.renderer.domElement.setAttribute("aria-label", "Процедурная сцена полёта");
     this.container.append(this.renderer.domElement);
     this.scene.background = new THREE.Color(0x82989b);
-    this.scene.fog = new THREE.FogExp2(0x82989b, 0.000032);
+    this.scene.fog = new THREE.FogExp2(0x82989b, 0.000018);
     this.scene.add(this.terrainRoot, this.featureRoot, this.markerRoot, this.combatRenderer.root);
     this.buildSky();
-    this.scene.add(new THREE.HemisphereLight(0xcbd6d2, 0x3b4037, 0.94));
+    this.scene.add(new THREE.HemisphereLight(0xd8e5ee, 0x45463f, 1.18));
+    this.sun.intensity = 2.35;
     this.sun.position.set(-4500, 7000, -2500);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(1024, 1024);
-    this.sun.shadow.camera.near = 50;
-    this.sun.shadow.camera.far = 12_000;
-    this.sun.shadow.camera.left = -2200;
-    this.sun.shadow.camera.right = 2200;
-    this.sun.shadow.camera.top = 2200;
-    this.sun.shadow.camera.bottom = -2200;
-    this.sun.shadow.bias = -0.00008;
-    this.sun.shadow.normalBias = 2.2;
+    this.sun.castShadow = false;
     this.scene.add(this.sun, this.sun.target);
     this.cargoMesh.castShadow = true;
     this.cargoMesh.visible = false;
@@ -156,7 +158,6 @@ export class ThreeFlightWorld {
       manifest.landcover
         ? fetch(manifest.landcover.url).then(assertResponse).then((response) => response.arrayBuffer()).catch(() => null)
         : Promise.resolve(null),
-      this.initializePhysics(),
     ]);
     this.heightData = new Float32Array(heightBuffer);
     this.landcoverData = landcoverBuffer ? new Uint8Array(landcoverBuffer) : null;
@@ -170,7 +171,6 @@ export class ThreeFlightWorld {
     );
     this.buildVegetation();
     await this.loadDrone(droneProfile);
-    this.buildPhysics(manifest.target.x, manifest.target.y);
     this.collisionSample.streamingWarning = false;
     report?.(1, "Процедурный сектор готов");
   }
@@ -245,9 +245,6 @@ export class ThreeFlightWorld {
         FEATURE_STREAM_RADIUS,
       );
     }
-    if (this.lastColliderCenter.distanceToSquared(new THREE.Vector2(state.position.x, state.position.y)) > 650 * 650) {
-      this.buildPhysics(state.position.x, state.position.y);
-    }
   }
 
   renderCargo(cargo: CargoState | null): void {
@@ -280,7 +277,9 @@ export class ThreeFlightWorld {
     this.cinematicTarget = pointToThree(position);
     this.cinematicTime = 0;
     if (this.aircraft) this.aircraft.visible = false;
-    if (addDroneExplosion) this.combatRenderer.spawnDroneExplosion(position);
+    if (addDroneExplosion) {
+      this.combatRenderer.spawnDroneExplosion(position, this.sampleSurface(position.x, position.y));
+    }
   }
 
   endImpactCinematic(): void {
@@ -292,6 +291,23 @@ export class ThreeFlightWorld {
 
   surfaceHeightAt(x: number, y: number): number {
     return this.sampleSurface(x, y);
+  }
+
+  segmentHitsBuilding(start: Vec3, end: Vec3): boolean {
+    const deltaX = end.x - start.x;
+    const deltaY = end.y - start.y;
+    const deltaZ = end.z - start.z;
+    const distance = Math.hypot(deltaX, deltaY, deltaZ);
+    const steps = Math.max(1, Math.ceil(distance / 1.25));
+    for (let index = 0; index <= steps; index += 1) {
+      const t = index / steps;
+      if (this.buildingOccupiesPoint(
+        start.x + deltaX * t,
+        start.y + deltaY * t,
+        start.z + deltaZ * t,
+      )) return true;
+    }
+    return false;
   }
 
   compactScenarioSpawn(originalSpawn: Vec3, target: Vec3): Vec3 {
@@ -313,17 +329,22 @@ export class ThreeFlightWorld {
     const nearby = [...this.featureBuildQueue]
       .filter(({ chunk }) => this.loadedFeatureChunks.has(chunk.id))
       .sort((a, b) => {
-        const distanceA = Math.hypot(a.chunk.x + a.chunk.size / 2 - spawn.x, a.chunk.y + a.chunk.size / 2 - spawn.y);
-        const distanceB = Math.hypot(b.chunk.x + b.chunk.size / 2 - spawn.x, b.chunk.y + b.chunk.size / 2 - spawn.y);
-        return distanceA - distanceB;
+        const routeDistanceA = distancePointToSegment2d(a.centerX, a.centerY, spawn, target);
+        const routeDistanceB = distancePointToSegment2d(b.centerX, b.centerY, spawn, target);
+        if (Math.abs(routeDistanceA - routeDistanceB) > 1) return routeDistanceA - routeDistanceB;
+        return Math.hypot(a.centerX - spawn.x, a.centerY - spawn.y)
+          - Math.hypot(b.centerX - spawn.x, b.centerY - spawn.y);
       })
-      .slice(0, 8);
-    const preparedIds = new Set(nearby.map(({ chunk }) => chunk.id));
-    const remaining = this.featureBuildQueue.filter(({ chunk }) => !preparedIds.has(chunk.id));
+      .filter((job) => distancePointToSegment2d(job.centerX, job.centerY, spawn, target) <= 1_450)
+      .slice(0, 40);
+    const preparedIds = new Set(nearby.map(({ cellId }) => cellId));
+    const remaining = this.featureBuildQueue.filter(({ cellId }) => !preparedIds.has(cellId));
     this.featureBuildQueue.length = 0;
     this.featureBuildQueue.push(...remaining);
-    for (const queued of nearby) this.buildFeatureChunk(queued.chunk, queued.features);
-    this.buildPhysics(spawn.x, spawn.y);
+    for (let index = 0; index < nearby.length; index += 1) {
+      this.buildFeatureCell(nearby[index]);
+      if (index % 2 === 1) await yieldToBrowser();
+    }
     const routeX = target.x - spawn.x;
     const routeY = target.y - spawn.y;
     const routeLength = Math.max(1, Math.hypot(routeX, routeY));
@@ -355,9 +376,10 @@ export class ThreeFlightWorld {
     this.qualityAccumulator += delta;
     if (this.qualityAccumulator >= 1.5) {
       this.qualityAccumulator = 0;
-      const maximum = Math.min(window.devicePixelRatio, 1.25);
-      if (this.frameRateAverage < 55 && this.currentPixelRatio > 0.8) {
-        this.currentPixelRatio = Math.max(0.8, this.currentPixelRatio - 0.1);
+      const maximum = this.maximumPixelRatio();
+      const minimum = Math.min(maximum, 0.72);
+      if (this.frameRateAverage < 56 && this.currentPixelRatio > minimum) {
+        this.currentPixelRatio = Math.max(minimum, this.currentPixelRatio - 0.1);
         this.renderer.setPixelRatio(this.currentPixelRatio);
         this.resize();
       } else if (this.frameRateAverage > 59 && this.currentPixelRatio < maximum) {
@@ -374,7 +396,7 @@ export class ThreeFlightWorld {
       && this.frameRateAverage > 57
     ) {
       this.drainFeatureBuildQueue();
-      this.featureBuildCooldown = 0.65;
+      this.featureBuildCooldown = 0.22;
     }
     this.renderer.render(this.scene, this.camera);
   }
@@ -398,38 +420,41 @@ export class ThreeFlightWorld {
   updateCollisionSampler(state: FlightState): CollisionSample {
     const basis = basisFromEuler(state.yaw, state.pitch, state.roll);
     let minimumClearance = Number.POSITIVE_INFINITY;
-    let terrainCollision = false;
-    for (const probe of this.collisionProbes) {
-      const position = transformLocalPoint(state.position, basis, probe);
-      const surface = this.sampleSurface(position.x, position.y);
-      const clearance = position.z - surface;
-      minimumClearance = Math.min(minimumClearance, clearance);
-      if (clearance <= 0.35) terrainCollision = true;
+    let worldCollision = false;
+    const travelDistance = Math.hypot(
+      state.position.x - state.previousPosition.x,
+      state.position.y - state.previousPosition.y,
+      state.position.z - state.previousPosition.z,
+    );
+    const sweepSteps = Math.max(1, Math.ceil(travelDistance / 0.65));
+    for (let sweepIndex = 0; sweepIndex <= sweepSteps; sweepIndex += 1) {
+      const t = sweepIndex / sweepSteps;
+      const center = {
+        x: THREE.MathUtils.lerp(state.previousPosition.x, state.position.x, t),
+        y: THREE.MathUtils.lerp(state.previousPosition.y, state.position.y, t),
+        z: THREE.MathUtils.lerp(state.previousPosition.z, state.position.z, t),
+      };
+      for (const probe of this.collisionProbes) {
+        const position = transformLocalPoint(center, basis, probe);
+        const terrain = this.sampleSurface(position.x, position.y);
+        const clearance = position.z - terrain;
+        minimumClearance = Math.min(minimumClearance, clearance);
+        if (clearance <= 0.35 || this.buildingOccupiesPoint(position.x, position.y, position.z)) {
+          worldCollision = true;
+        }
+      }
     }
-    let shapeCollision = false;
-    if (this.rapierWorld && this.droneShape) {
-      const previous = pointToThree(state.previousPosition);
-      const current = pointToThree(state.position);
-      const velocity = current.clone().sub(previous);
-      const quaternion = new THREE.Quaternion().setFromRotationMatrix(this.aircraft?.matrix ?? new THREE.Matrix4());
-      shapeCollision = Boolean(this.rapierWorld.castShape(
-        previous,
-        quaternion,
-        velocity,
-        this.droneShape,
-        0,
-        1,
-        true,
-      ));
-    }
-    const surface = this.sampleSurface(state.position.x, state.position.y);
+    const surface = Math.max(
+      this.sampleSurface(state.position.x, state.position.y),
+      this.buildingTopAt(state.position.x, state.position.y),
+    );
     Object.assign(this.collisionSample, {
       surfaceHeight: surface,
       altitudeAgl: Math.max(0, state.position.z - surface),
       measuredAt: state.elapsed,
       mode: minimumClearance < 180 ? "near-surface" : "cruise",
-      collided: state.elapsed > 3 && (terrainCollision || shapeCollision),
-      heightSamplesPerSecond: this.collisionProbes.length * 60,
+      collided: state.elapsed > 3 && worldCollision,
+      heightSamplesPerSecond: this.collisionProbes.length * (sweepSteps + 1) * 60,
       streamingWarning: false,
     } satisfies CollisionSample);
     return this.collisionSample;
@@ -457,31 +482,6 @@ export class ThreeFlightWorld {
     this.waterMaterial.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
-  }
-
-  private async initializePhysics(): Promise<void> {
-    if (this.rapierWorld) return;
-    await RAPIER.init();
-    this.rapierWorld = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-    this.droneShape = new RAPIER.Cuboid(1.75, 0.4, 1.25);
-  }
-
-  private buildPhysics(centerX: number, centerY: number): void {
-    if (!this.rapierWorld) return;
-    this.rapierWorld.free();
-    this.rapierWorld = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-    this.lastColliderCenter.set(centerX, centerY);
-    const childParents = new Set(this.features.buildings.map((building) => building.parentId).filter(Boolean));
-    const collisionBuildings = this.features.buildings.filter((building) =>
-      Math.hypot(building.x - centerX, building.y - centerY) <= 900
-      && !(building.hasParts && childParents.has(building.id))
-    );
-    for (const building of collisionBuildings) {
-      const collider = buildingColliderMesh(building, this.sampleSurface(building.x, building.y));
-      if (collider.indices.length >= 3) {
-        this.rapierWorld.createCollider(RAPIER.ColliderDesc.trimesh(collider.vertices, collider.indices));
-      }
-    }
   }
 
   private buildTerrain(): void {
@@ -528,8 +528,10 @@ export class ThreeFlightWorld {
     const indices = new Uint32Array(boundaryCount * (radialSteps - 1) * 6);
     const color = new THREE.Color();
     const horizonTint = new THREE.Color(0x566159);
+    const waterHorizonTint = new THREE.Color(0x5595aa);
     const fogTint = new THREE.Color(0x82989b);
     const edgeHeights = boundary.map(([x, y]) => this.sampleSurface(x, y));
+    const edgeLandcover = boundary.map(([x, y]) => this.sampleLandcover(x, y));
     const averageEdgeHeight = edgeHeights.reduce((sum, height) => sum + height, 0) / edgeHeights.length;
     const smoothRadius = 18;
     const smoothEdgeHeights = edgeHeights.map((_, index) => {
@@ -554,13 +556,16 @@ export class ThreeFlightWorld {
         const farBlend = THREE.MathUtils.smoothstep(t, 0.1, 0.72);
         const nearHeight = THREE.MathUtils.lerp(edgeHeight, smoothEdgeHeights[boundaryIndex], nearBlend);
         const distantHeight = averageEdgeHeight * 0.18 - 230 + broadRelief;
-        const height = THREE.MathUtils.lerp(nearHeight, distantHeight, farBlend);
+        const isWaterHorizon = edgeLandcover[boundaryIndex] === 80;
+        const height = isWaterHorizon
+          ? THREE.MathUtils.lerp(edgeHeight, edgeHeight - 8, farBlend)
+          : THREE.MathUtils.lerp(nearHeight, distantHeight, farBlend);
         positions[vertexOffset * 3] = x;
         positions[vertexOffset * 3 + 1] = height;
         positions[vertexOffset * 3 + 2] = -y;
         // The horizon deliberately has no categorical land-cover sampling:
         // stretching edge pixels for tens of kilometres creates radial bands.
-        color.copy(horizonTint);
+        color.copy(isWaterHorizon ? waterHorizonTint : horizonTint);
         const silhouetteNoise = (Math.sin(boundaryIndex * 0.037) + Math.cos(boundaryIndex * 0.019)) * 0.025;
         color.offsetHSL(0, 0, silhouetteNoise);
         const atmosphericFade = THREE.MathUtils.smoothstep(t, 0.02, 0.32);
@@ -699,8 +704,17 @@ export class ThreeFlightWorld {
       .then((response) => response.json() as Promise<GeneratedFeatureSet>)
       .then((features) => {
         this.loadedFeatureChunks.set(chunk.id, features);
-        this.featureDataDirty = true;
-        this.featureBuildQueue.push({ chunk, features });
+        if (!this.featureDataDirty) {
+          this.features.roads.push(...features.roads);
+          this.features.buildings.push(...features.buildings);
+          this.features.water.push(...features.water);
+          this.indexBuildings(features.buildings, false);
+        }
+        this.featureBuildQueue.push(...partitionFeatureChunk(chunk, features));
+        this.featureBuildQueue.sort((a, b) =>
+          Math.hypot(a.centerX - this.lastFeatureCenter.x, a.centerY - this.lastFeatureCenter.y)
+          - Math.hypot(b.centerX - this.lastFeatureCenter.x, b.centerY - this.lastFeatureCenter.y)
+        );
       })
       .finally(() => this.featureChunkLoads.delete(chunk.id));
     this.featureChunkLoads.set(chunk.id, load);
@@ -724,13 +738,24 @@ export class ThreeFlightWorld {
       this.loadedFeatureChunks.delete(chunkId);
       this.featureDataDirty = true;
     }
+    for (let index = this.featureBuildQueue.length - 1; index >= 0; index -= 1) {
+      if (!this.loadedFeatureChunks.has(this.featureBuildQueue[index].chunk.id)) {
+        this.featureBuildQueue.splice(index, 1);
+      }
+    }
   }
 
-  private buildFeatureChunk(chunk: WorldChunk, features: GeneratedFeatureSet): void {
-    if (this.featureRoot.getObjectByName(`features:${chunk.id}`)) return;
-    const root = new THREE.Group();
-    root.name = `features:${chunk.id}`;
-    const origin: [number, number] = [chunk.x + chunk.size / 2, chunk.y + chunk.size / 2];
+  private buildFeatureCell(job: FeatureBuildJob): void {
+    let root = this.featureRoot.getObjectByName(`features:${job.chunk.id}`) as THREE.Group | null;
+    if (!root) {
+      root = new THREE.Group();
+      root.name = `features:${job.chunk.id}`;
+      this.featureRoot.add(root);
+    }
+    if (root.getObjectByName(`feature-cell:${job.cellId}`)) return;
+    const cellRoot = new THREE.Group();
+    cellRoot.name = `feature-cell:${job.cellId}`;
+    const { features, origin } = job;
     const roads = createRoadMesh(
       features.roads,
       (x, y) => this.sampleSurface(x, y),
@@ -739,24 +764,24 @@ export class ThreeFlightWorld {
     );
     if (roads) {
       roads.position.set(origin[0], 0, -origin[1]);
-      root.add(roads);
+      cellRoot.add(roads);
     }
     if (features.buildings.length > 0) {
-      root.add(createProceduralBuildings(
+      cellRoot.add(createProceduralBuildings(
         features.buildings,
         (x, y) => this.sampleSurface(x, y),
         this.renderer.capabilities.getMaxAnisotropy(),
         origin,
       ));
     }
-    this.buildWaterChunk(root, features.water, origin);
-    this.featureRoot.add(root);
+    this.buildWaterChunk(cellRoot, features.water, origin);
+    root.add(cellRoot);
   }
 
   private drainFeatureBuildQueue(): void {
     const queued = this.featureBuildQueue.shift();
     if (!queued || !this.loadedFeatureChunks.has(queued.chunk.id)) return;
-    this.buildFeatureChunk(queued.chunk, queued.features);
+    this.buildFeatureCell(queued);
   }
 
   private buildWaterChunk(root: THREE.Group, waters: GeneratedFeatureSet["water"], origin: [number, number]): void {
@@ -855,11 +880,6 @@ export class ThreeFlightWorld {
         profile.wingspan,
         profile.airframeHeight,
       );
-      this.droneShape = new RAPIER.Cuboid(
-        profile.airframeLength * 0.47,
-        profile.airframeHeight * 0.44,
-        profile.wingspan * 0.47,
-      );
     }
     this.cameraPosition.set(0, 0, 0);
     this.aircraft.traverse((object) => {
@@ -931,9 +951,18 @@ export class ThreeFlightWorld {
     return top;
   }
 
-  private indexBuildings(): void {
-    this.buildingCells.clear();
-    for (const building of this.features.buildings) {
+  private buildingOccupiesPoint(x: number, y: number, z: number): boolean {
+    for (const building of this.buildingCells.get(buildingCellKey(x, y)) ?? []) {
+      if (!buildingContains(building, x, y)) continue;
+      const ground = this.sampleSurface(building.x, building.y);
+      if (z >= ground + building.minHeight - 0.35 && z <= ground + building.height + 0.35) return true;
+    }
+    return false;
+  }
+
+  private indexBuildings(buildings: GeneratedBuilding[] = this.features.buildings, reset = true): void {
+    if (reset) this.buildingCells.clear();
+    for (const building of buildings) {
       const radius = Math.hypot(building.width, building.depth) / 2;
       const minColumn = Math.floor((building.x - radius) / 250);
       const maxColumn = Math.floor((building.x + radius) / 250);
@@ -986,7 +1015,6 @@ export class ThreeFlightWorld {
     this.features = { roads: [], buildings: [], water: [] };
     this.combatRenderer.clear();
     this.lastFeatureCenter.set(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
-    this.lastColliderCenter.set(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
     disposeProceduralBuildingResources();
     disposeRoadResources();
     this.loadedChunks = 0;
@@ -995,10 +1023,95 @@ export class ThreeFlightWorld {
   private resize(): void {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
+    const maximum = this.maximumPixelRatio(width, height);
+    if (this.currentPixelRatio > maximum) {
+      this.currentPixelRatio = maximum;
+      this.renderer.setPixelRatio(this.currentPixelRatio);
+    }
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
   }
+
+  private maximumPixelRatio(
+    width = Math.max(1, this.container.clientWidth || window.innerWidth),
+    height = Math.max(1, this.container.clientHeight || window.innerHeight),
+  ): number {
+    const pixelBudgetRatio = Math.sqrt(MAX_RENDER_PIXELS / Math.max(1, width * height));
+    return Math.max(0.55, Math.min(window.devicePixelRatio, 1.2, pixelBudgetRatio));
+  }
+}
+
+function partitionFeatureChunk(chunk: WorldChunk, features: GeneratedFeatureSet): FeatureBuildJob[] {
+  const cellSize = chunk.size / RENDER_CELLS_PER_FEATURE_CHUNK;
+  const cells = new Map<string, GeneratedFeatureSet>();
+  const cellForPoint = (x: number, y: number): { column: number; row: number; features: GeneratedFeatureSet } => {
+    const column = THREE.MathUtils.clamp(
+      Math.floor((x - chunk.x) / cellSize),
+      0,
+      RENDER_CELLS_PER_FEATURE_CHUNK - 1,
+    );
+    const row = THREE.MathUtils.clamp(
+      Math.floor((y - chunk.y) / cellSize),
+      0,
+      RENDER_CELLS_PER_FEATURE_CHUNK - 1,
+    );
+    const key = `${column}:${row}`;
+    let cell = cells.get(key);
+    if (!cell) {
+      cell = { roads: [], buildings: [], water: [] };
+      cells.set(key, cell);
+    }
+    return { column, row, features: cell };
+  };
+
+  for (const building of features.buildings) {
+    cellForPoint(building.x, building.y).features.buildings.push(building);
+  }
+  for (const road of features.roads) {
+    if (road.points.length === 0) continue;
+    const midpoint = road.points[Math.floor(road.points.length / 2)];
+    cellForPoint(midpoint[0], midpoint[1]).features.roads.push(road);
+  }
+  for (const water of features.water) {
+    if (water.points.length === 0) continue;
+    const centroid = water.points.reduce(
+      (sum, point) => [sum[0] + point[0], sum[1] + point[1]] as [number, number],
+      [0, 0] as [number, number],
+    );
+    cellForPoint(centroid[0] / water.points.length, centroid[1] / water.points.length).features.water.push(water);
+  }
+
+  return [...cells.entries()].map(([gridKey, cellFeatures]) => {
+    const [column, row] = gridKey.split(":").map(Number);
+    const centerX = chunk.x + (column + 0.5) * cellSize;
+    const centerY = chunk.y + (row + 0.5) * cellSize;
+    return {
+      chunk,
+      cellId: `${chunk.id}:${gridKey}`,
+      centerX,
+      centerY,
+      origin: [centerX, centerY],
+      features: cellFeatures,
+    };
+  });
+}
+
+function distancePointToSegment2d(x: number, y: number, start: Vec3, end: Vec3): number {
+  const segmentX = end.x - start.x;
+  const segmentY = end.y - start.y;
+  const lengthSquared = segmentX * segmentX + segmentY * segmentY;
+  if (lengthSquared <= Number.EPSILON) return Math.hypot(x - start.x, y - start.y);
+  const t = THREE.MathUtils.clamp(
+    ((x - start.x) * segmentX + (y - start.y) * segmentY) / lengthSquared,
+    0,
+    1,
+  );
+  return Math.hypot(x - (start.x + segmentX * t), y - (start.y + segmentY * t));
+}
+
+function yieldToBrowser(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
 
 function pointToThree(point: Vec3): THREE.Vector3 {
@@ -1051,14 +1164,18 @@ function createCoastalWaterMaterial(): THREE.MeshBasicMaterial {
 float grazing = pow(1.0 - clamp(waterView.y, 0.0, 1.0), 1.45);
 float broadWave = sin(vWaterWorldPosition.x * 0.010 + vWaterWorldPosition.z * 0.013)
   + sin(vWaterWorldPosition.x * 0.024 - vWaterWorldPosition.z * 0.018) * 0.35;
-vec3 deepWater = vec3(0.025, 0.20, 0.29);
-vec3 reflectedSky = vec3(0.34, 0.66, 0.80);
-vec3 waterColor = mix(deepWater, reflectedSky, 0.22 + grazing * 0.48);
-waterColor *= 0.985 + broadWave * 0.012;
+float fineWave = sin(vWaterWorldPosition.x * 0.081 + vWaterWorldPosition.z * 0.067)
+  + cos(vWaterWorldPosition.z * 0.094 - vWaterWorldPosition.x * 0.052);
+float crest = smoothstep(1.45, 1.95, fineWave);
+vec3 deepWater = vec3(0.075, 0.405, 0.555);
+vec3 reflectedSky = vec3(0.47, 0.76, 0.89);
+vec3 waterColor = mix(deepWater, reflectedSky, 0.34 + grazing * 0.48);
+waterColor *= 0.99 + broadWave * 0.016;
+waterColor += vec3(0.12, 0.19, 0.21) * crest * 0.16;
 vec4 diffuseColor = vec4(waterColor, opacity);`,
       );
   };
-  material.customProgramCacheKey = () => "aerocart-fast-coastal-water-v2";
+  material.customProgramCacheKey = () => "aerocart-fast-coastal-water-v3";
   return material;
 }
 
